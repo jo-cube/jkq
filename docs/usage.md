@@ -459,13 +459,15 @@ Ready records are batched, but a partial batch is dispatched before waiting
 for more Kafka input. `-u` additionally flushes stdout for each emitted record;
 without it the normal stdout buffer can delay small outputs.
 
-JSON evaluation uses an automatic shared evaluator pool, including parallel
-records from the same partition. There is no `--jobs` option. With `cpus` from
-Rust's available parallelism and `pollers` the actual active consumer count,
-the pool size is `max(1, ceil(cpus / 2), cpus - pollers - 1)`, capped by the
-global admitted-record limit. This leaves an allowance for polling and output
-without shrinking evaluation below half the available CPUs. Identity runs
-bypass the pool.
+JSON evaluation uses a shared pool of worker threads, including parallel
+records from the same partition. `--threads N` sets the pool size; the default
+`auto` uses, with `cpus` from Rust's available parallelism and `pollers` the
+actual active consumer count, `max(1, ceil(cpus / 2), cpus - pollers - 1)`.
+This leaves an allowance for polling and output without shrinking evaluation
+below half the available CPUs. Either way the pool is capped by
+`--max-inflight-records`. `--threads` counts only JSON workers: Kafka pollers
+(`--consumers`), the output writer, and librdkafka's own threads are extra.
+Identity runs bypass the pool and start no workers.
 
 Output remains ordered within each partition. `--unordered` emits transformed
 records as workers complete and removes that guarantee.

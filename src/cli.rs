@@ -179,6 +179,9 @@ pub struct RawCli {
     /// Emit records in completion order
     #[arg(long)]
     unordered: bool,
+    /// JSON worker threads, or auto
+    #[arg(long, value_name = "N", default_value = "auto", value_parser = parse_threads)]
+    threads: WorkerThreads,
     /// Maximum admitted records awaiting ordered drain
     #[arg(long, default_value_t = DEFAULT_MAX_INFLIGHT_RECORDS)]
     max_inflight_records: usize,
@@ -404,6 +407,12 @@ pub enum EndPosition {
     Snapshot,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorkerThreads {
+    Auto,
+    Exact(usize),
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct RuntimeLimits {
     pub max_inflight_records: usize,
@@ -432,6 +441,7 @@ pub struct RuntimeConfig {
     pub consumers: usize,
     pub range_sharding: bool,
     pub unordered: bool,
+    pub threads: WorkerThreads,
     pub limits: RuntimeLimits,
     pub transform: TransformPlan,
     pub output: OutputPlan,
@@ -668,6 +678,7 @@ impl RawCli {
             consumers: self.consumers,
             range_sharding: self.range_sharding,
             unordered: self.unordered,
+            threads: self.threads,
             limits: RuntimeLimits {
                 max_inflight_records: self.max_inflight_records,
                 max_inflight_bytes: self.max_inflight_bytes,
@@ -904,6 +915,16 @@ fn parse_duration(value: &str) -> Result<Duration, String> {
     Ok(Duration::from_millis(milliseconds))
 }
 
+fn parse_threads(value: &str) -> Result<WorkerThreads, String> {
+    if value == "auto" {
+        return Ok(WorkerThreads::Auto);
+    }
+    match value.parse::<usize>() {
+        Ok(0) | Err(_) => Err("threads must be a positive integer or auto".to_owned()),
+        Ok(threads) => Ok(WorkerThreads::Exact(threads)),
+    }
+}
+
 fn parse_size(value: &str) -> Result<usize, String> {
     let (number, multiplier) = if let Some(value) = value.strip_suffix("GiB") {
         (value, 1024_u128.pow(3))
@@ -1034,11 +1055,25 @@ mod tests {
     }
 
     #[test]
-    fn evaluator_concurrency_is_not_a_cli_option() {
+    fn threads_default_to_auto_and_reject_zero() {
+        let base = ["jkq", "-b", "localhost", "-t", "events"];
+        assert_eq!(resolve(&base).unwrap().threads, WorkerThreads::Auto);
+        for (value, threads) in [
+            ("auto", WorkerThreads::Auto),
+            ("3", WorkerThreads::Exact(3)),
+        ] {
+            let config = resolve(&[base.as_slice(), &["--threads", value]].concat()).unwrap();
+            assert_eq!(config.threads, threads);
+        }
+        for value in ["0", "-1", "many", ""] {
+            assert!(
+                resolve(&[base.as_slice(), &["--threads", value]].concat()).is_err(),
+                "{value}"
+            );
+        }
         for option in ["-j", "--jobs"] {
             let error =
-                RawCli::try_parse_from(["jkq", "-b", "localhost", "-t", "events", option, "2"])
-                    .unwrap_err();
+                RawCli::try_parse_from([base.as_slice(), &[option, "2"]].concat()).unwrap_err();
             assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
         }
     }
@@ -1714,6 +1749,8 @@ mod tests {
         assert!(help.contains("Number of Kafka consumers"));
         assert!(help.contains("--consumers <CONSUMERS>"));
         assert!(!help.contains("--jobs"));
+        assert!(help.contains("--threads <N>"));
+        assert!(help.contains("[default: auto]"));
         for flag in [
             "--drop-if",
             "--keep-if",

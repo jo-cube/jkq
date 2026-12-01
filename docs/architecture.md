@@ -3,7 +3,7 @@
 `jkq` is a threaded Kafka JSON-processing pipeline around directly assigned
 librdkafka consumers. The design keeps Kafka ownership, record actions,
 ordering, and shutdown visible while isolating expression runtime values
-inside an automatic evaluator pool.
+inside an evaluator pool sized by `--threads` (default `auto`).
 
 ```text
 CLI and Kafka properties
