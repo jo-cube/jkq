@@ -80,7 +80,7 @@ The default start is `beginning`. `-o, --offset` accepts:
 
 A successful timestamp lookup with no matching record resolves to the current
 high watermark. A failed partition lookup is a startup error, even with
-`--on-kafka-error continue`. Absolute offsets are passed directly to Kafka.
+`--on-kafka-error skip`. Absolute offsets are passed directly to Kafka.
 When a fixed end is at or before the start, the partition is an empty range
 and completes without polling. Otherwise, an unavailable start is
 reported if Kafka rejects it; `jkq` does not reset it to the beginning or end.
@@ -365,12 +365,12 @@ failures into an explicit action:
 |---|---|
 | `--on-invalid-json` | `fail`, `drop`, `tombstone`, `pass` |
 | `--on-eval-error` | `fail`, `drop`, `tombstone` |
-| `--on-kafka-error` | `fail`, `continue` |
+| `--on-kafka-error` | `fail`, `skip` |
 
 `pass` preserves the original payload exactly. It cannot be selected for
 invalid JSON with `--envelope-payload json`. Fatal Kafka state errors and
 offset errors reported while polling remain fatal even when
-`--on-kafka-error continue` is selected.
+`--on-kafka-error skip` is selected.
 
 JSONata compile errors are command-line errors. Runtime evaluation errors name
 the failing drop predicate, tombstone predicate, or projection. The pipeline

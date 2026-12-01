@@ -380,7 +380,7 @@ enum RawEvaluationPolicy {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 pub enum KafkaErrorPolicy {
     Fail,
-    Continue,
+    Skip,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -1705,6 +1705,15 @@ mod tests {
                 .unwrap_err()
                 .contains("$vars input must be a JSON object")
         );
+    }
+
+    #[test]
+    fn kafka_record_errors_fail_by_default_or_are_skipped() {
+        let base = ["jkq", "-b", "x", "-t", "t"];
+        assert_eq!(resolve(&base).unwrap().kafka_error, KafkaErrorPolicy::Fail);
+        let skip = resolve(&[base.as_slice(), &["--on-kafka-error", "skip"]].concat()).unwrap();
+        assert_eq!(skip.kafka_error, KafkaErrorPolicy::Skip);
+        assert!(resolve(&[base.as_slice(), &["--on-kafka-error", "continue"]].concat()).is_err());
     }
 
     #[test]

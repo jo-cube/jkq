@@ -304,7 +304,7 @@ mod tests {
             "--max-inflight-per-partition",
             "1",
             "--on-kafka-error",
-            "continue",
+            "skip",
             "-q",
             "-f",
             "%p:%s\\n",
@@ -343,7 +343,7 @@ mod tests {
             "-c",
             "3",
             "--on-kafka-error",
-            "continue",
+            "skip",
             "-q",
             "-f",
             "%p\\n",
@@ -417,7 +417,7 @@ mod tests {
     }
 
     #[test]
-    fn out_of_range_offsets_fail_even_when_record_errors_continue() {
+    fn out_of_range_offsets_fail_even_when_record_errors_are_skipped() {
         let fixture = Fixture::new("out-of-range-offset", 1);
         fixture.produce(0, Some(b"0"), None, 0, None);
         let config = fixture.config(&[
@@ -427,7 +427,7 @@ mod tests {
             "100",
             "--follow",
             "--on-kafka-error",
-            "continue",
+            "skip",
         ]);
         let mut input = KafkaInput::prepare(&config).unwrap().pop().unwrap();
 
