@@ -199,7 +199,7 @@ absent input, while payload-dependent predicates and all projections are skipped
 so surviving tombstones remain tombstones. Records selected by `--tombstone-if`
 or `--tombstone-unless` follow `--drop-tombstones` before projection. An
 identity transform also bypasses parsing unless `--on-invalid-json` was supplied
-explicitly or a JSON-value envelope was requested.
+explicitly or a JSON-payload envelope was requested.
 
 ### Metadata and Deferred Preparation
 
@@ -264,7 +264,7 @@ pipeline termination. Under `-u`/`--unbuffered`, stdout remains wrapped in its
 buffer and flushes once per emitted record.
 Optional ISO 8601 envelope timestamps are converted only by the writer, with
 range checks before streaming the envelope; source metadata remains numeric.
-For a JSON-value envelope, the writer inserts compact JSON bytes produced by
+For a JSON-payload envelope, the writer inserts compact JSON bytes produced by
 the worker or projection and labels them with `payloadEncoding: "json"`.
 
 Statistics are disabled by default. Disabled counter updates return before any
@@ -289,7 +289,7 @@ covers owned bytes copied from the source record:
 - header names, header values, and their owned vector slots, when required.
 
 The charge intentionally excludes the worker-local output buffer, evaluation
-intermediates, projected output, the writer-local payload-format buffer, and compact pass output for a JSON-value envelope. It
+intermediates, projected output, the writer-local payload-format buffer, and compact pass output for a JSON-payload envelope. It
 also excludes librdkafka's native fetch queue, which follows librdkafka's
 prefetch configuration. Batch extraction retains at most 31 additional native
 messages per poller outside admission; their record sizes and shared native
@@ -371,7 +371,7 @@ not finished or a poller, worker, or stdout cannot progress.
   so survivors remain tombstones. `--defer-json` permits full absent-input
   evaluation including projection of source tombstones.
 - Pass-through preserves exact source payload bytes unless the user explicitly
-  requests a JSON-value envelope or payload format.
+  requests a JSON-payload envelope or payload format.
 - Payload formatting applies only to emitted non-tombstone actions and does not
   change their action name.
 - Ordering is per partition, never global.
@@ -380,7 +380,7 @@ not finished or a poller, worker, or stdout cannot progress.
 - Tombstones, empty payloads, and JSON `null` remain distinct.
 - Channels, admitted record counts, per-partition records, and owned source
   bytes are bounded; JSONata intermediates, projected output, payload-formatted
-  output, and compact JSON-value envelope output are not covered by the byte
+  output, and compact JSON-payload envelope output are not covered by the byte
   budget.
 - stdout is record data; diagnostics and statistics use stderr.
 - Errors follow explicit policy and are never silently successful.

@@ -388,7 +388,7 @@ pub enum EnvelopePayload {
     /// Encode bytes as a UTF-8 or base64 string; does not force JSON parsing
     String,
     /// Embed valid JSON; forces validation and compacts pass-through payloads
-    Value,
+    Json,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -496,7 +496,7 @@ impl OutputPlan {
     }
 
     pub fn embeds_json(&self) -> bool {
-        matches!(self, Self::Envelope(EnvelopePayload::Value))
+        matches!(self, Self::Envelope(EnvelopePayload::Json))
     }
 }
 
@@ -559,16 +559,15 @@ impl RawCli {
         }
 
         let envelope_payload = self.envelope_payload;
-        if envelope_payload == EnvelopePayload::Value
+        if envelope_payload == EnvelopePayload::Json
             && self.on_invalid_json == Some(RawInvalidJsonPolicy::Pass)
         {
             return Err(
-                "--envelope-payload value cannot be combined with --on-invalid-json pass"
-                    .to_owned(),
+                "--envelope-payload json cannot be combined with --on-invalid-json pass".to_owned(),
             );
         }
         let force_json_validation = !self.defer_json
-            && (self.on_invalid_json.is_some() || envelope_payload == EnvelopePayload::Value);
+            && (self.on_invalid_json.is_some() || envelope_payload == EnvelopePayload::Json);
         let invalid_json = match self.on_invalid_json.unwrap_or(RawInvalidJsonPolicy::Fail) {
             RawInvalidJsonPolicy::Fail => InvalidJsonPolicy::Fail,
             RawInvalidJsonPolicy::Drop => InvalidJsonPolicy::Drop,
@@ -1244,7 +1243,7 @@ mod tests {
                 "-p",
                 "0",
                 "--envelope-payload",
-                "value",
+                "json",
             ],
             vec![
                 "jkq",
@@ -1256,7 +1255,7 @@ mod tests {
                 "0",
                 "-J",
                 "--envelope-payload",
-                "value",
+                "json",
                 "--on-invalid-json",
                 "pass",
             ],
@@ -1473,7 +1472,7 @@ mod tests {
             "--defer-json",
             "-J",
             "--envelope-payload",
-            "value",
+            "json",
         ])
         .unwrap();
         assert!(value.needs_worker());
@@ -1533,7 +1532,7 @@ mod tests {
     }
 
     #[test]
-    fn json_value_envelope_forces_validation_without_changing_the_default() {
+    fn json_envelope_payload_forces_validation_without_changing_the_default() {
         let default = resolve(&["jkq", "-b", "x", "-t", "t", "-p", "0", "-J"]).unwrap();
         assert!(!default.transform.capabilities.needs_worker);
         assert!(matches!(
@@ -1551,14 +1550,27 @@ mod tests {
             "0",
             "-J",
             "--envelope-payload",
-            "value",
+            "json",
         ])
         .unwrap();
         assert!(value.transform.capabilities.needs_worker);
         assert!(matches!(
             value.output,
-            OutputPlan::Envelope(EnvelopePayload::Value)
+            OutputPlan::Envelope(EnvelopePayload::Json)
         ));
+        assert!(
+            resolve(&[
+                "jkq",
+                "-b",
+                "x",
+                "-t",
+                "t",
+                "-J",
+                "--envelope-payload",
+                "value"
+            ])
+            .is_err()
+        );
     }
 
     #[test]

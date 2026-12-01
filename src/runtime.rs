@@ -1572,7 +1572,7 @@ mod tests {
         let config = config(&[
             "-J",
             "--envelope-payload",
-            "value",
+            "json",
             "--project",
             r#"{"id":id}"#,
         ]);

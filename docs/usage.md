@@ -161,7 +161,7 @@ For each non-tombstone input, `jkq`:
    it when `--drop-tombstones` is set;
 3. applies the optional `--project` expression to surviving records;
 4. otherwise passes the source payload through, preserving its exact bytes
-   unless `--envelope-payload value` is selected.
+   unless `--envelope-payload json` is selected.
 
 All predicate options are repeatable. `--drop-if` and `--tombstone-if` trigger
 only on Boolean `true`; `--keep-if` and `--tombstone-unless` trigger only on
@@ -320,7 +320,7 @@ encoding `"base64"`. Null uses a JSON null value, null encoding, and length
 `-1`. This keeps pass-through bytes exact and represents invalid JSON handled
 with the `pass` policy without changing the schema.
 
-`--envelope-payload value` embeds the post-transform payload as a JSON value:
+`--envelope-payload json` embeds the post-transform payload as a JSON value:
 
 ```json
 {"topic":"events","partition":0,"offset":42,"timestamp":null,"timestampType":null,"key":"key","keyEncoding":"utf8","keyLength":3,"headers":[],"action":"project","payload":{"id":1},"payloadEncoding":"json","payloadLength":8}
@@ -335,7 +335,7 @@ source text `null` and a projected JSON `null` have payload `null`, encoding
 `"json"`, and length `4`; a tombstone has payload `null`, null encoding, and
 length `-1`.
 
-JSON-value envelopes force JSON validation even when no expressions are used.
+JSON-payload envelopes force JSON validation even when no expressions are used.
 They cannot be combined with `--on-invalid-json pass`, because every emitted
 non-tombstone payload must retain the JSON-value schema.
 
@@ -368,7 +368,7 @@ failures into an explicit action:
 | `--on-kafka-error` | `fail`, `continue` |
 
 `pass` preserves the original payload exactly. It cannot be selected for
-invalid JSON with `--envelope-payload value`. Fatal Kafka state errors and
+invalid JSON with `--envelope-payload json`. Fatal Kafka state errors and
 offset errors reported while polling remain fatal even when
 `--on-kafka-error continue` is selected.
 
@@ -603,7 +603,7 @@ the downstream protocol has its own framing.
 
 Avoid `--unbuffered` on throughput-oriented runs. JSON envelopes are useful
 when their self-describing metadata is required; a focused `-f` format avoids
-encoding fields the downstream consumer does not use. JSON-value envelopes
+encoding fields the downstream consumer does not use. JSON-payload envelopes
 also compactly serialize pass-through payloads, so use that mode when the
 downstream consumer benefits from a typed JSON field.
 

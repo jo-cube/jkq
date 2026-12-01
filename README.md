@@ -23,7 +23,7 @@ A successfully processed input record produces one of four actions:
 
 - **drop**: write nothing;
 - **tombstone**: retain the source metadata with a null Kafka payload;
-- **pass**: preserve the exact source value bytes unless a JSON-value envelope
+- **pass**: preserve the exact source value bytes unless a JSON-payload envelope
   is requested;
 - **project**: write a compact JSON result.
 
@@ -147,7 +147,7 @@ envelopes:
 jkq -b localhost:9092 -t events -p 0 -J
 ```
 
-Add `--envelope-payload value` to embed the post-transform payload as JSON
+Add `--envelope-payload json` to embed the post-transform payload as JSON
 instead of a JSON string.
 
 The default output is `%s\n`. Use `%R%s` or another explicit frame when

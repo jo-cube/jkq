@@ -36,7 +36,7 @@ payload and:
    dropping it when `--drop-tombstones` is set;
 3. evaluates `--project` for surviving records, when present;
 4. otherwise passes through the source payload, preserving its exact bytes
-   unless `--envelope-payload value` requests compact JSON serialization.
+   unless `--envelope-payload json` requests compact JSON serialization.
 
 Workers validate each payload once into a borrowed `jx::RawJson` and reuse it
 across expressions without constructing a JSON tree; see
@@ -103,7 +103,7 @@ tombstones so survivors stay tombstones.
   `$meta.isTombstone` is true; `$` and `$$` are missing. They can be projected
   into ordinary output records. `--drop-tombstones` still drops them first.
 - Without projection, source bytes pass through exactly. A surviving tombstone
-  remains a tombstone. A JSON-value envelope prepares a surviving non-null
+  remains a tombstone. A JSON-payload envelope prepares a surviving non-null
   passthrough payload when it needs serialization; a projection is already JSON.
 
 In deferred mode, `--on-invalid-json` selects the policy for preparation that
