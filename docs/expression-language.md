@@ -120,8 +120,8 @@ All action predicates require exactly one JSONata Boolean result:
 
 | Option | Triggers on |
 |---|---|
-| `--drop-if`, `--drop-if-file`, `--tombstone-if`, `--tombstone-if-file` | Boolean `true` |
-| `--drop-unless`, `--drop-unless-file`, `--keep-if`, `--keep-if-file`, `--tombstone-unless`, `--tombstone-unless-file` | Boolean `false` |
+| `--drop-if`, `--tombstone-if` | Boolean `true` |
+| `--drop-unless`, `--keep-if`, `--tombstone-unless` | Boolean `false` |
 
 Missing, null, numbers, strings, arrays, objects, functions, and regular
 expressions are evaluation errors governed by `--on-eval-error`; `unless` and
@@ -130,8 +130,9 @@ without rewriting through `$not`. Note that in JSONata `missing != "x"` returns
 `false`, so `--drop-if 'field != "x"'` keeps records missing `field`; prefer
 `--keep-if 'field = "x"'` or `--drop-if '$not(field = "x")'`.
 
-All options are repeatable. Mixed `if`/`unless`/`keep-if` and `-file`
-occurrences retain command-line order within their action stage and stop at the
+All options are repeatable, and each accepts `@path` to read its expression
+from a UTF-8 file. Mixed `if`/`unless`/`keep-if` occurrences, inline or from
+files, retain command-line order within their action stage and stop at the
 first trigger. The drop stage always precedes the tombstone stage, regardless of
 interleaving on the command line. A trigger skips remaining predicates and
 projection. `--drop-tombstones` also drops records selected by any tombstone
@@ -144,10 +145,9 @@ identical across polarities.
   --tombstone-unless 'retained = true'
 ```
 
-Compile and evaluation diagnostics identify each option's occurrence number (and
-`line:column` for compile errors), for example `keep-if predicate #1` or
-`drop-unless predicate #2`. Existing `if` diagnostics retain `drop predicate #N`
-and `tombstone predicate #N` labels.
+Compile and evaluation diagnostics name the option, its file when the value
+was `@path`, and its occurrence number (plus `line:column` for compile errors),
+for example `--keep-if #1`, `--drop-unless @rules.jsonata #2`, or `--project`.
 
 This strict embedding boundary applies only to the final action result. Native
 JSONata effective-Boolean rules still apply inside path filters, conditionals,
@@ -191,11 +191,10 @@ not a Kafka tombstone.
 --vars '{"tenant":"acme","cutoff":1000}'
 ```
 
-`--vars-file` reads the same object from a UTF-8 file and is mutually exclusive
-with `--vars`:
+`--vars @path` reads the same object from a UTF-8 file:
 
 ```sh
---vars-file variables.json
+--vars @variables.json
 ```
 
 File errors, invalid JSON, and non-object roots fail during startup and

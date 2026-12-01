@@ -51,7 +51,7 @@ native safe Rust formatters in `src/output.rs`.
 Before polling, `jkq`:
 
 1. parses and validates the CLI and librdkafka properties;
-2. reads an optional `--vars-file`, compiles every expression, and
+2. reads `@path` values from files, compiles every expression, and
    validates the strict JSON `$vars` object;
 3. stores immutable compiled `jx::Expression` values with shared compile-time
    `$vars` bindings in the transform plan;

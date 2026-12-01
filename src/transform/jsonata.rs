@@ -201,10 +201,12 @@ impl<'a> Worker<'a> {
                             .map_err(jx::ConsumeError::Evaluation)
                             .and_then(|evaluation| evaluation.write_json(&mut self.output)),
                     }
-                    .map_err(|error| evaluation_error("projection", error.to_string()))?;
+                    .map_err(|error| {
+                        evaluation_error(&self.plan.projection_origin, error.to_string())
+                    })?;
                     if !present {
                         return Err(evaluation_error(
-                            "projection",
+                            &self.plan.projection_origin,
                             "projection emitted no results".to_owned(),
                         ));
                     }

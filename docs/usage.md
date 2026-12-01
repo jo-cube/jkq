@@ -137,31 +137,29 @@ jkq -b localhost:9092 -t events -p 0 \
 ```
 
 All expressions use native [JSONata](https://jsonata.org/) syntax and semantics.
-Every predicate and projection option also has a `-file` counterpart
-(`--drop-if-file`, `--drop-unless-file`, `--keep-if-file`,
-`--tombstone-if-file`, `--tombstone-unless-file`, and `--project-file`) that
-reads UTF-8 JSONata source from disk. `--project` and `--project-file` are
-mutually exclusive; predicate file options participate in command-line order
-alongside inline predicates.
+A value that starts with `@` is read from that UTF-8 file instead, for every
+predicate, `--project`, and `--vars`: `--keep-if @active.jsonata`,
+`--project @shape.jsonata`, `--vars @policy.json`. No JSONata expression or
+JSON object starts with `@`, so inline values need no escaping. File-sourced
+predicates keep their command-line position among inline predicates, and
+diagnostics name the file, for example `--keep-if @active.jsonata #1`.
 
 `--vars <object>` accepts one strict JSON object and binds it as `$vars` for
-every expression. `--vars-file <path>` reads the same object from a UTF-8 file;
-the two options are mutually exclusive. File errors, invalid JSON, and
-non-object roots are startup errors and are also rejected by `--check`.
+every expression; `--vars @path` reads it from a file. File errors, invalid
+UTF-8, invalid JSON, and non-object roots are startup errors and are also
+rejected by `--check`.
 Expressions access values through paths such as `$vars.tenant`,
 `$vars.policy.cutoff`, and `$vars["non-identifier"]`. Referencing `$vars`
 without supplying it evaluates as JSONata `Undefined`.
 
 For each non-tombstone input, `jkq`:
 
-1. evaluates `--drop-if`, `--drop-unless`, and `--keep-if` predicates (and their
-   `-file` variants) together in command-line order, dropping the record on the
-   first trigger;
-2. evaluates `--tombstone-if` and `--tombstone-unless` predicates (and their
-   `-file` variants) together in command-line order, tombstoning the record on
-   the first trigger, or dropping it when `--drop-tombstones` is set;
-3. applies the optional `--project` / `--project-file` expression to surviving
-   records;
+1. evaluates `--drop-if`, `--drop-unless`, and `--keep-if` predicates together
+   in command-line order, dropping the record on the first trigger;
+2. evaluates `--tombstone-if` and `--tombstone-unless` predicates together in
+   command-line order, tombstoning the record on the first trigger, or dropping
+   it when `--drop-tombstones` is set;
+3. applies the optional `--project` expression to surviving records;
 4. otherwise passes the source payload through, preserving its exact bytes
    unless `--envelope-payload value` is selected.
 
@@ -540,7 +538,7 @@ whitelist override the blacklist, and passes records in neither set:
 
 ```sh
 jkq -F kafka.properties -t events -p 0-31 \
-  --vars-file policy.json \
+  --vars @policy.json \
   --tombstone-if '(
     $key := tenant & ":" & account;
     ($lookup($vars.blacklist, $key) = true) and
@@ -670,7 +668,7 @@ policy='(
 
 jkq -F kafka.properties -t events -p 0-31 \
   --count-per-partition 100000 \
-  --vars-file policy.json \
+  --vars @policy.json \
   --tombstone-if "$policy" \
   --stats-interval 10s \
   -f '%K\t%k%R%s' > sample.bin

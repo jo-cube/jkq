@@ -12,7 +12,7 @@ use clap::{Arg, ArgAction, ArgMatches, Args, Command, FromArgMatches, Parser, Va
 use crate::{
     output::{CompiledFormat, OutputRequirements, TimestampFormat},
     transform::{
-        PredicateSource, TransformPlan, build_plan,
+        ExpressionSource, PredicateSource, TransformPlan, build_plan,
         jsonata::{ErrorPolicies, EvaluationPolicy, InvalidJsonPolicy},
     },
 };
@@ -25,13 +25,14 @@ pub(crate) const MAX_ASSIGNED_PARTITIONS: usize = 100_000;
 
 const LONG_HELP: &str = "\
 RECORD PIPELINE:
-  1. Drop stage: --drop-if, --drop-unless, --keep-if (and *-file variants)
-     evaluate in command-line order; first match drops the record.
-  2. Tombstone stage: --tombstone-if, --tombstone-unless (and *-file variants)
-     evaluate in command-line order; first match tombstones (or drops with
+  1. Drop stage: --drop-if, --drop-unless, --keep-if evaluate in command-line
+     order; first match drops the record.
+  2. Tombstone stage: --tombstone-if, --tombstone-unless evaluate in
+     command-line order; first match tombstones (or drops with
      --drop-tombstones).
-  3. Output: --project / --project-file reshapes surviving records; otherwise
-     exact source bytes pass through.
+  3. Output: --project reshapes surviving records; otherwise exact source
+     bytes pass through.
+  Expression and --vars values starting with @ are read from that file.
 
 TOMBSTONES & METADATA PREDICATES:
   - --drop-tombstones drops both source Kafka tombstones and predicate-generated
@@ -58,7 +59,7 @@ JSONATA NOTES ($meta, $vars, missing fields):
     timestampType (\"createTime\"|\"logAppendTime\"|null), key, keyEncoding,
     keyLength, headers ([{name,value,valueEncoding,valueLength}]),
     valueLength (-1 for tombstones), isTombstone (boolean).
-  - $vars: immutable strict JSON object supplied via --vars or --vars-file.
+  - $vars: immutable strict JSON object supplied via --vars.
 
 OFFSETS (-o / --offset):
   beginning | end | <offset> | -<last_n>
@@ -126,17 +127,11 @@ pub struct RawCli {
     #[arg(long)]
     defer_json: bool,
     /// Project each surviving record with this JSONata expression
-    #[arg(long, conflicts_with = "project_file")]
+    #[arg(long, value_name = "EXPR")]
     project: Option<String>,
-    /// Read the --project JSONata expression from a UTF-8 file
-    #[arg(long, value_name = "PATH", conflicts_with = "project")]
-    project_file: Option<PathBuf>,
     /// Strict JSON object available as $vars
-    #[arg(long, value_name = "OBJECT")]
+    #[arg(long, value_name = "OBJECT|@PATH")]
     vars: Option<String>,
-    /// Read the strict JSON object available as $vars from a file
-    #[arg(long, value_name = "PATH", conflicts_with = "vars")]
-    vars_file: Option<PathBuf>,
     /// Build each non-tombstone payload before final -f formatting
     #[arg(long, value_name = "FORMAT", conflicts_with = "json_envelope")]
     payload_format: Option<String>,
@@ -216,25 +211,34 @@ pub struct RawCli {
 #[derive(Debug)]
 struct RawPredicate {
     value: String,
-    is_file: bool,
     flag: &'static str,
     trigger: bool,
-    origin: String,
+    ordinal: usize,
 }
 
 impl RawPredicate {
     fn resolve(self) -> Result<PredicateSource, String> {
-        let source = if self.is_file {
-            fs::read_to_string(&self.value)
-                .map_err(|error| format!("cannot read --{} {}: {error}", self.flag, self.value))?
-        } else {
-            self.value
-        };
+        let expression = read_value(self.flag, self.value)?;
         Ok(PredicateSource {
-            source,
+            source: expression.source,
             trigger: self.trigger,
-            origin: self.origin,
+            origin: format!("{} #{}", expression.origin, self.ordinal),
         })
+    }
+}
+
+/// Reads `@PATH` values as UTF-8 files; the origin names the option and file.
+fn read_value(flag: &str, value: String) -> Result<ExpressionSource, String> {
+    match value.strip_prefix('@') {
+        Some(path) => Ok(ExpressionSource {
+            source: fs::read_to_string(path)
+                .map_err(|error| format!("cannot read --{flag} {value}: {error}"))?,
+            origin: format!("--{flag} {value}"),
+        }),
+        None => Ok(ExpressionSource {
+            source: value,
+            origin: format!("--{flag}"),
+        }),
     }
 }
 
@@ -244,74 +248,49 @@ struct PredicateArgs {
     tombstones: Vec<RawPredicate>,
 }
 
+const DROP_PREDICATES: &[(&str, &str, bool, &str)] = &[
+    (
+        "drop_if",
+        "drop-if",
+        true,
+        "Drop records when this JSONata predicate returns Boolean true; repeatable",
+    ),
+    (
+        "drop_unless",
+        "drop-unless",
+        false,
+        "Drop records when this JSONata predicate returns Boolean false; repeatable",
+    ),
+    (
+        "keep_if",
+        "keep-if",
+        false,
+        "Keep only records where this JSONata predicate returns Boolean true (drops on false); repeatable",
+    ),
+];
+
+const TOMBSTONE_PREDICATES: &[(&str, &str, bool, &str)] = &[
+    (
+        "tombstone_if",
+        "tombstone-if",
+        true,
+        "Tombstone records when this JSONata predicate returns Boolean true; repeatable",
+    ),
+    (
+        "tombstone_unless",
+        "tombstone-unless",
+        false,
+        "Tombstone records when this JSONata predicate returns Boolean false; repeatable",
+    ),
+];
+
 impl Args for PredicateArgs {
     fn augment_args(mut command: Command) -> Command {
-        for (id, flag, value_name, help) in [
-            (
-                "drop_if",
-                "drop-if",
-                "EXPR",
-                "Drop records when this JSONata predicate returns Boolean true; repeatable",
-            ),
-            (
-                "drop_if_file",
-                "drop-if-file",
-                "PATH",
-                "Read a --drop-if JSONata predicate from a UTF-8 file; repeatable",
-            ),
-            (
-                "drop_unless",
-                "drop-unless",
-                "EXPR",
-                "Drop records when this JSONata predicate returns Boolean false; repeatable",
-            ),
-            (
-                "drop_unless_file",
-                "drop-unless-file",
-                "PATH",
-                "Read a --drop-unless JSONata predicate from a UTF-8 file; repeatable",
-            ),
-            (
-                "keep_if",
-                "keep-if",
-                "EXPR",
-                "Keep only records where this JSONata predicate returns Boolean true (drops on false); repeatable",
-            ),
-            (
-                "keep_if_file",
-                "keep-if-file",
-                "PATH",
-                "Read a --keep-if JSONata predicate from a UTF-8 file; repeatable",
-            ),
-            (
-                "tombstone_if",
-                "tombstone-if",
-                "EXPR",
-                "Tombstone records when this JSONata predicate returns Boolean true; repeatable",
-            ),
-            (
-                "tombstone_if_file",
-                "tombstone-if-file",
-                "PATH",
-                "Read a --tombstone-if JSONata predicate from a UTF-8 file; repeatable",
-            ),
-            (
-                "tombstone_unless",
-                "tombstone-unless",
-                "EXPR",
-                "Tombstone records when this JSONata predicate returns Boolean false; repeatable",
-            ),
-            (
-                "tombstone_unless_file",
-                "tombstone-unless-file",
-                "PATH",
-                "Read a --tombstone-unless JSONata predicate from a UTF-8 file; repeatable",
-            ),
-        ] {
+        for &(id, flag, _, help) in DROP_PREDICATES.iter().chain(TOMBSTONE_PREDICATES) {
             command = command.arg(
                 Arg::new(id)
                     .long(flag)
-                    .value_name(value_name)
+                    .value_name("EXPR")
                     .num_args(1)
                     .action(ArgAction::Append)
                     .value_parser(clap::value_parser!(String))
@@ -329,100 +308,22 @@ impl Args for PredicateArgs {
 impl FromArgMatches for PredicateArgs {
     fn from_arg_matches(matches: &ArgMatches) -> Result<Self, clap::Error> {
         Ok(Self {
-            drops: ordered_predicates(
-                matches,
-                &[
-                    ("drop_if", "drop-if", false, true, "drop predicate"),
-                    (
-                        "drop_if_file",
-                        "drop-if-file",
-                        true,
-                        true,
-                        "drop-if-file predicate",
-                    ),
-                    (
-                        "drop_unless",
-                        "drop-unless",
-                        false,
-                        false,
-                        "drop-unless predicate",
-                    ),
-                    (
-                        "drop_unless_file",
-                        "drop-unless-file",
-                        true,
-                        false,
-                        "drop-unless-file predicate",
-                    ),
-                    ("keep_if", "keep-if", false, false, "keep-if predicate"),
-                    (
-                        "keep_if_file",
-                        "keep-if-file",
-                        true,
-                        false,
-                        "keep-if-file predicate",
-                    ),
-                ],
-            ),
-            tombstones: ordered_predicates(
-                matches,
-                &[
-                    (
-                        "tombstone_if",
-                        "tombstone-if",
-                        false,
-                        true,
-                        "tombstone predicate",
-                    ),
-                    (
-                        "tombstone_if_file",
-                        "tombstone-if-file",
-                        true,
-                        true,
-                        "tombstone-if-file predicate",
-                    ),
-                    (
-                        "tombstone_unless",
-                        "tombstone-unless",
-                        false,
-                        false,
-                        "tombstone-unless predicate",
-                    ),
-                    (
-                        "tombstone_unless_file",
-                        "tombstone-unless-file",
-                        true,
-                        false,
-                        "tombstone-unless-file predicate",
-                    ),
-                ],
-            ),
+            drops: ordered_predicates(matches, DROP_PREDICATES),
+            tombstones: ordered_predicates(matches, TOMBSTONE_PREDICATES),
         })
     }
 
     fn update_from_arg_matches(&mut self, matches: &ArgMatches) -> Result<(), clap::Error> {
         let updated = Self::from_arg_matches(matches)?;
-        if [
-            "drop_if",
-            "drop_if_file",
-            "drop_unless",
-            "drop_unless_file",
-            "keep_if",
-            "keep_if_file",
-        ]
-        .into_iter()
-        .any(|id| matches.contains_id(id))
+        if DROP_PREDICATES
+            .iter()
+            .any(|(id, ..)| matches.contains_id(id))
         {
             self.drops = updated.drops;
         }
-        if [
-            "tombstone_if",
-            "tombstone_if_file",
-            "tombstone_unless",
-            "tombstone_unless_file",
-        ]
-        .into_iter()
-        .any(|id| matches.contains_id(id))
+        if TOMBSTONE_PREDICATES
+            .iter()
+            .any(|(id, ..)| matches.contains_id(id))
         {
             self.tombstones = updated.tombstones;
         }
@@ -432,11 +333,11 @@ impl FromArgMatches for PredicateArgs {
 
 fn ordered_predicates(
     matches: &ArgMatches,
-    options: &[(&str, &'static str, bool, bool, &str)],
+    options: &[(&str, &'static str, bool, &str)],
 ) -> Vec<RawPredicate> {
     let mut predicates: Vec<_> = options
         .iter()
-        .flat_map(|&(id, flag, is_file, trigger, category)| {
+        .flat_map(|&(id, flag, trigger, _)| {
             matches
                 .indices_of(id)
                 .into_iter()
@@ -448,10 +349,9 @@ fn ordered_predicates(
                         position,
                         RawPredicate {
                             value: value.clone(),
-                            is_file,
                             flag,
                             trigger,
-                            origin: format!("{category} #{}", ordinal + 1),
+                            ordinal: ordinal + 1,
                         },
                     )
                 })
@@ -676,13 +576,9 @@ impl RawCli {
             RawEvaluationPolicy::Drop => EvaluationPolicy::Drop,
             RawEvaluationPolicy::Tombstone => EvaluationPolicy::Tombstone,
         };
-        let file_variables = self
-            .vars_file
-            .as_ref()
-            .map(|path| {
-                fs::read_to_string(path)
-                    .map_err(|error| format!("cannot read --vars-file {}: {error}", path.display()))
-            })
+        let variables = self
+            .vars
+            .map(|value| read_value("vars", value))
             .transpose()?;
         let drops = self
             .predicates
@@ -696,21 +592,18 @@ impl RawCli {
             .into_iter()
             .map(RawPredicate::resolve)
             .collect::<Result<Vec<_>, _>>()?;
-        let file_projection = self
-            .project_file
-            .as_ref()
-            .map(|path| {
-                fs::read_to_string(path).map_err(|error| {
-                    format!("cannot read --project-file {}: {error}", path.display())
-                })
-            })
+        let projection = self
+            .project
+            .map(|value| read_value("project", value))
             .transpose()?;
         let mut transform = build_plan(
             &drops,
             &tombstones,
             self.drop_tombstones,
-            file_projection.as_deref().or(self.project.as_deref()),
-            file_variables.as_deref().or(self.vars.as_deref()),
+            projection.as_ref(),
+            variables
+                .as_ref()
+                .map(|variables| variables.source.as_str()),
             force_json_validation,
         )?;
         transform.defer_json = self.defer_json;
@@ -1289,9 +1182,7 @@ mod tests {
                 "-p",
                 "0",
                 "--vars",
-                "{}",
-                "--vars-file",
-                "vars.json",
+                "@/nonexistent/jkq-vars.json",
             ],
             vec![
                 "jkq",
@@ -1425,11 +1316,11 @@ mod tests {
     #[test]
     fn mixed_predicate_compile_errors_identify_the_option_occurrence() {
         for (if_flag, unless_flag, category) in [
-            ("--drop-if", "--drop-unless", "drop-unless predicate #2"),
+            ("--drop-if", "--drop-unless", "--drop-unless #2"),
             (
                 "--tombstone-if",
                 "--tombstone-unless",
-                "tombstone-unless predicate #2",
+                "--tombstone-unless #2",
             ),
         ] {
             let error = resolve(&[
@@ -1697,7 +1588,7 @@ mod tests {
     }
 
     #[test]
-    fn vars_file_uses_the_existing_variable_plan() {
+    fn vars_at_path_uses_the_existing_variable_plan() {
         let path = std::env::temp_dir().join(format!("jkq-vars-{}.json", std::process::id()));
         let path_text = path.to_string_lossy().into_owned();
         let source = r#"{"tenant":"acme","cutoff":10}"#;
@@ -1711,8 +1602,8 @@ mod tests {
             "t",
             "-p",
             "0",
-            "--vars-file",
-            &path_text,
+            "--vars",
+            &format!("@{path_text}"),
             "--project",
             "$vars",
             "--check",
@@ -1726,8 +1617,8 @@ mod tests {
             "t",
             "-p",
             "0",
-            "--vars-file",
-            &path_text,
+            "--vars",
+            &format!("@{path_text}"),
         ]);
         fs::remove_file(path).unwrap();
 
@@ -1816,22 +1707,14 @@ mod tests {
         ] {
             assert!(help.contains(&format!("{flag} <EXPR>")));
         }
-        for flag in [
-            "--drop-if-file",
-            "--drop-unless-file",
-            "--keep-if-file",
-            "--tombstone-if-file",
-            "--tombstone-unless-file",
-            "--project-file",
-        ] {
-            assert!(help.contains(&format!("{flag} <PATH>")));
-        }
+        assert!(!help.contains("-file"));
+        assert!(help.contains("--project <EXPR>"));
+        assert!(help.contains("--vars <OBJECT|@PATH>"));
         assert!(help.contains("TOMBSTONES & METADATA PREDICATES:"));
         assert!(help.contains("combined metadata+payload predicate"));
         assert!(help.contains("$meta fields:"));
         assert!(help.contains("Drop source and predicate-generated tombstones before projection"));
         assert!(help.contains("Strict JSON object available as $vars"));
-        assert!(help.contains("Read the strict JSON object available as $vars from a file"));
         assert!(help.contains("Build each non-tombstone payload before final -f formatting"));
         assert!(help.contains("Format output with kcat-compatible placeholders"));
         assert!(help.contains("[default: %s\\n]"));
@@ -1845,60 +1728,85 @@ mod tests {
     }
 
     #[test]
-    fn keep_if_expression_files_and_compile_locations_resolve_in_order() {
+    fn at_path_expressions_and_compile_locations_resolve_in_order() {
         let dir = std::env::temp_dir().join(format!("jkq-expr-files-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let drop_file = dir.join("drop.jsonata");
         let keep_file = dir.join("keep.jsonata");
         let proj_file = dir.join("proj.jsonata");
+        let bad_file = dir.join("bad.jsonata");
+        let invalid_utf8 = dir.join("invalid.jsonata");
         fs::write(&drop_file, "disabled = true").unwrap();
         fs::write(&keep_file, "$meta.key = 'k1'").unwrap();
         fs::write(&proj_file, "{\"id\": id}").unwrap();
+        fs::write(&bad_file, "id\n+ [").unwrap();
+        fs::write(&invalid_utf8, b"\xff").unwrap();
+        let at = |path: &PathBuf| format!("@{}", path.display());
+        let base = ["jkq", "-b", "localhost", "-t", "events"];
 
-        let config = resolve(&[
-            "jkq",
-            "-b",
-            "localhost",
-            "-t",
-            "events",
-            "--keep-if-file",
-            keep_file.to_str().unwrap(),
-            "--drop-if-file",
-            drop_file.to_str().unwrap(),
-            "--keep-if",
-            "status = 'ok'",
-            "--project-file",
-            proj_file.to_str().unwrap(),
-        ])
+        let config = resolve(
+            &[
+                base.as_slice(),
+                &[
+                    "--keep-if",
+                    &at(&keep_file),
+                    "--drop-if",
+                    &at(&drop_file),
+                    "--keep-if",
+                    "status = 'ok'",
+                    "--project",
+                    &at(&proj_file),
+                ],
+            ]
+            .concat(),
+        )
         .unwrap();
+        let compile_error =
+            resolve(&[base.as_slice(), &["--keep-if", &at(&bad_file)]].concat()).unwrap_err();
+        let utf8_error =
+            resolve(&[base.as_slice(), &["--project", &at(&invalid_utf8)]].concat()).unwrap_err();
+        let missing = dir.join("missing.jsonata");
+        let missing_error =
+            resolve(&[base.as_slice(), &["--drop-if", &at(&missing)]].concat()).unwrap_err();
         fs::remove_dir_all(&dir).unwrap();
 
         assert_eq!(config.transform.drops.len(), 3);
         assert!(!config.transform.drops[0].trigger);
         assert_eq!(
             config.transform.drops[0].origin,
-            "keep-if-file predicate #1"
+            format!("--keep-if {} #1", at(&keep_file))
         );
         assert!(config.transform.drops[1].trigger);
         assert_eq!(
             config.transform.drops[1].origin,
-            "drop-if-file predicate #1"
+            format!("--drop-if {} #1", at(&drop_file))
         );
         assert!(!config.transform.drops[2].trigger);
-        assert_eq!(config.transform.drops[2].origin, "keep-if predicate #1");
+        assert_eq!(config.transform.drops[2].origin, "--keep-if #2");
         assert!(config.transform.projection.is_some());
+        assert_eq!(
+            config.transform.projection_origin,
+            format!("--project {}", at(&proj_file))
+        );
+        assert!(
+            compile_error.starts_with(&format!(
+                "--keep-if {} #1 JSONata compile error at 2:",
+                at(&bad_file)
+            )),
+            "{compile_error}"
+        );
+        for (error, path) in [(utf8_error, &invalid_utf8), (missing_error, &missing)] {
+            assert!(
+                error.starts_with("cannot read --") && error.contains(&at(path)),
+                "{error}"
+            );
+        }
 
-        let err = resolve(&[
-            "jkq",
-            "-b",
-            "localhost",
-            "-t",
-            "events",
-            "--project",
-            "id\n+ [",
-        ])
-        .unwrap_err();
-        assert!(err.contains("at 2:"), "{err}");
+        let err = resolve(&[base.as_slice(), &["--project", "id\n+ ["]].concat()).unwrap_err();
+        assert!(
+            err.starts_with("--project JSONata compile error at 2:"),
+            "{err}"
+        );
     }
 
     #[test]

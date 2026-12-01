@@ -11,6 +11,12 @@ pub struct PlanCapabilities {
 }
 
 #[derive(Debug)]
+pub struct ExpressionSource {
+    pub source: String,
+    pub origin: String,
+}
+
+#[derive(Debug)]
 pub struct PredicateSource {
     pub source: String,
     pub trigger: bool,
@@ -30,6 +36,7 @@ pub struct TransformPlan {
     pub tombstones: Vec<Predicate>,
     pub drop_tombstones: bool,
     pub projection: Option<Expression>,
+    pub projection_origin: String,
     pub capabilities: PlanCapabilities,
     pub defer_json: bool,
     metadata_bindings: Vec<bool>,
@@ -55,7 +62,7 @@ pub fn build_plan(
     drops: &[PredicateSource],
     tombstones: &[PredicateSource],
     drop_tombstones: bool,
-    projection: Option<&str>,
+    projection: Option<&ExpressionSource>,
     variables: Option<&str>,
     force_json_validation: bool,
 ) -> Result<TransformPlan, String> {
@@ -87,8 +94,9 @@ pub fn build_plan(
     };
     let drops = predicates(drops)?;
     let tombstones = predicates(tombstones)?;
+    let projection_origin = projection.map_or_else(String::new, |source| source.origin.clone());
     let projection = projection
-        .map(|source| compile_expression(&options, source, "projection"))
+        .map(|source| compile_expression(&options, &source.source, &source.origin))
         .transpose()?;
     let mut metadata_fields = MetadataFields::NONE;
     let mut metadata_bindings =
@@ -116,6 +124,7 @@ pub fn build_plan(
         tombstones,
         drop_tombstones,
         projection,
+        projection_origin,
         defer_json: false,
         metadata_bindings,
     })
@@ -151,6 +160,13 @@ fn uses_metadata(source: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn projection(source: &str) -> ExpressionSource {
+        ExpressionSource {
+            source: source.to_owned(),
+            origin: "--project".to_owned(),
+        }
+    }
+
     #[test]
     fn startup_plan_accepts_jsonata_and_reports_parse_errors() {
         build_plan(
@@ -161,7 +177,7 @@ mod tests {
             }],
             &[],
             false,
-            Some(r#"{"id": id, "total": $sum(items.price)}"#),
+            Some(&projection(r#"{"id": id, "total": $sum(items.price)}"#)),
             None,
             false,
         )
@@ -185,7 +201,15 @@ mod tests {
 
     #[test]
     fn regex_object_values_compile_before_record_serialization() {
-        build_plan(&[], &[], false, Some(r#"{"value": /x/}"#), None, false).unwrap();
+        build_plan(
+            &[],
+            &[],
+            false,
+            Some(&projection(r#"{"value": /x/}"#)),
+            None,
+            false,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -194,7 +218,7 @@ mod tests {
             &[],
             &[],
             false,
-            Some("$vars.tenant"),
+            Some(&projection("$vars.tenant")),
             Some(r#"{"tenant":"acme","cutoff":1000}"#),
             false,
         )

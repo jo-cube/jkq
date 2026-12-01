@@ -1,5 +1,5 @@
 use super::*;
-use crate::transform::{PredicateSource, build_plan};
+use crate::transform::{ExpressionSource, PredicateSource, build_plan};
 use clap::Parser;
 
 const FAIL: ErrorPolicies = ErrorPolicies {
@@ -18,11 +18,18 @@ pub(super) fn plan(
         &if_predicates(drops, "drop predicate"),
         &if_predicates(tombstones, "tombstone predicate"),
         false,
-        projection,
+        projection.map(project).as_ref(),
         variables,
         validate,
     )
     .unwrap()
+}
+
+pub(super) fn project(source: &str) -> ExpressionSource {
+    ExpressionSource {
+        source: source.to_owned(),
+        origin: "--project".to_owned(),
+    }
 }
 
 fn if_predicates(sources: &[&str], category: &str) -> Vec<PredicateSource> {
@@ -263,11 +270,11 @@ fn mixed_predicate_errors_identify_the_option_occurrence() {
                 "--drop-if=false",
                 "--drop-unless=missing",
             ],
-            "drop-unless predicate #2",
+            "--drop-unless #2",
         ),
         (
             vec!["--drop-if=false", "--drop-unless=true", "--drop-if=missing"],
-            "drop predicate #2",
+            "--drop-if #2",
         ),
         (
             vec![
@@ -275,7 +282,7 @@ fn mixed_predicate_errors_identify_the_option_occurrence() {
                 "--tombstone-if=false",
                 "--tombstone-unless=missing",
             ],
-            "tombstone-unless predicate #2",
+            "--tombstone-unless #2",
         ),
     ] {
         let transform = cli_plan(&arguments);
@@ -342,7 +349,7 @@ fn drop_tombstones_applies_before_projection() {
         &[],
         &if_predicates(&["deleted"], "tombstone predicate"),
         true,
-        Some("id"),
+        Some(&project("id")),
         None,
         false,
     )
@@ -447,7 +454,7 @@ fn evaluation_errors_identify_the_expression_category() {
             None,
             "tombstone predicate #1",
         ),
-        (vec![], vec![], Some("$error(\"failure\")"), "projection"),
+        (vec![], vec![], Some("$error(\"failure\")"), "--project"),
     ] {
         let transform = plan(&drops, &tombstones, projection, None, false);
         assert!(
@@ -706,7 +713,7 @@ fn late_projection_failures_never_publish_partial_results() {
             match policy {
                 EvaluationPolicy::Fail => {
                     let error = result.unwrap_err().to_string();
-                    assert!(error.starts_with("projection evaluation error"), "{error}");
+                    assert!(error.starts_with("--project evaluation error"), "{error}");
                     assert!(error.contains(error_detail), "{error}");
                 }
                 EvaluationPolicy::Drop | EvaluationPolicy::Tombstone => {
@@ -945,10 +952,10 @@ fn predicates_require_one_complete_boolean_result() {
         r#"items.(flag ? false : $error("late predicate"))"#,
     ] {
         for (flag, category) in [
-            ("--drop-if", "drop predicate"),
-            ("--drop-unless", "drop-unless predicate"),
-            ("--tombstone-if", "tombstone predicate"),
-            ("--tombstone-unless", "tombstone-unless predicate"),
+            ("--drop-if", "--drop-if"),
+            ("--drop-unless", "--drop-unless"),
+            ("--tombstone-if", "--tombstone-if"),
+            ("--tombstone-unless", "--tombstone-unless"),
         ] {
             let transform = cli_plan(&[flag, expression]);
             let error = run(
@@ -1050,7 +1057,7 @@ fn shared_expression_indices_preserve_action_error_categories() {
             vec!["id = 0", "id = 1"],
             vec!["id = 2", "id = 3"],
             Some("$number(id)"),
-            "projection",
+            "--project",
         ),
     ] {
         let transform = plan(&drops, &tombstones, projection, None, false);
@@ -1226,5 +1233,49 @@ fn correlated_callbacks_and_invariant_code_preserve_worker_actions() {
             Action::Drop
         );
         assert_eq!(run(&transform, None).unwrap(), Action::Tombstone);
+    }
+}
+
+#[test]
+fn at_path_values_evaluate_exactly_like_inline_values() {
+    let dir = std::env::temp_dir().join(format!("jkq-at-path-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sources = [
+        ("--vars", r#"{"tenant":"acme","cutoff":10}"#),
+        ("--keep-if", "tenant = $vars.tenant"),
+        ("--drop-if", "status = \"void\""),
+        ("--tombstone-if", "deleted = true"),
+        ("--tombstone-unless", "amount >= 0"),
+        (
+            "--project",
+            r#"{"id": id, "large": amount >= $vars.cutoff}"#,
+        ),
+    ];
+    let mut inline = Vec::new();
+    let mut files = Vec::new();
+    for (index, (flag, source)) in sources.iter().enumerate() {
+        let path = dir.join(format!("{index}.txt"));
+        std::fs::write(&path, source).unwrap();
+        inline.extend([flag.to_string(), source.to_string()]);
+        files.extend([flag.to_string(), format!("@{}", path.display())]);
+    }
+    let inline = cli_plan(&inline.iter().map(String::as_str).collect::<Vec<_>>());
+    let files = cli_plan(&files.iter().map(String::as_str).collect::<Vec<_>>());
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    for record in [
+        br#"{"tenant":"acme","status":"open","amount":12,"id":1}"#.as_slice(),
+        br#"{"tenant":"acme","status":"open","amount":3,"id":2}"#,
+        br#"{"tenant":"other","status":"open","amount":12,"id":3}"#,
+        br#"{"tenant":"acme","status":"void","amount":12,"id":4}"#,
+        br#"{"tenant":"acme","deleted":true,"amount":12,"id":5}"#,
+        br#"{"tenant":"acme","amount":-1,"id":6}"#,
+    ] {
+        assert_eq!(
+            run(&files, Some(record)).unwrap(),
+            run(&inline, Some(record)).unwrap(),
+            "{}",
+            String::from_utf8_lossy(record)
+        );
     }
 }
