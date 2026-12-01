@@ -1,8 +1,11 @@
 # Usage
 
 `jkq` consumes one Kafka topic through direct partition assignment, transforms
-JSON values, and writes record data to stdout. Run `jkq --help` for the complete
-option list and `jkq --version` for the build version.
+JSON values, and writes record data to stdout. `jkq -h` lists the options in
+groups (source and range, selection and actions, output, errors, runtime, Kafka
+configuration) with the record pipeline and exit codes; `jkq --help` adds the
+pipeline details, offset forms, format placeholders, and examples.
+`jkq -V` prints the build version.
 
 Jump to [assignment and ranges](#assignment-and-ranges),
 [transforms](#transforms), [output](#output), [error policies](#error-policies),

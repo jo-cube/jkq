@@ -23,198 +23,291 @@ const DEFAULT_MAX_INFLIGHT_PER_PARTITION: usize = 8_192;
 const MAX_CONSUMERS: usize = 128;
 pub(crate) const MAX_ASSIGNED_PARTITIONS: usize = 100_000;
 
-const LONG_HELP: &str = "\
-RECORD PIPELINE:
-  1. Drop stage: --keep-if, --drop-if evaluate in command-line order; first
-     match drops the record.
-  2. Tombstone stage: --tombstone-if, --tombstone-unless evaluate in
-     command-line order; first match tombstones (or drops with
-     --drop-tombstones).
-  3. Output: --project reshapes surviving records; otherwise exact source
-     bytes pass through.
-  Expression and --vars values starting with @ are read from that file.
+const SOURCE: &str = "Source and range";
+const SELECTION: &str = "Selection and actions (JSONata; predicates must return true or false)";
+const OUTPUT: &str = "Output";
+const ERRORS: &str = "Errors (per record)";
+const RUNTIME: &str = "Runtime";
+const KAFKA: &str = "Kafka configuration";
 
-TOMBSTONES & METADATA PREDICATES:
-  - --drop-tombstones drops both source Kafka tombstones and predicate-generated
-    tombstones immediately.
-  - Metadata-only predicates (e.g. --keep-if '$meta.key = \"user-42\"') run on
-    both normal records and source tombstones automatically -- no --defer-json
-    needed.
-  - Payload predicates (e.g. --keep-if 'status = \"active\"') and --project skip
-    source tombstones by default so surviving tombstones remain tombstones.
-  - IMPORTANT: A single combined metadata+payload predicate (e.g.
-    --keep-if '$meta.key = \"user-42\" and status = \"active\"') depends on the
-    payload and therefore skips tombstones. Split metadata and payload checks
-    into separate flags when you want tombstones filtered by key/metadata too:
-      --keep-if '$meta.key = \"user-42\"' --keep-if 'status = \"active\"'
-  - Use --defer-json to skip JSON validation before metadata drops, or to let
-    source tombstones evaluate payload expressions / --project with absent input.
+const ABOUT: &str = "\
+Read a range of one Kafka topic, filter and reshape JSON records, and write
+them to stdout.";
 
-JSONATA NOTES ($meta, $vars, missing fields):
-  - All predicates require a strict Boolean result (true/false).
-  - In JSONata, missing != \"x\" evaluates to false (keeping missing records).
-    Prefer positive checks such as --keep-if 'tenant = $vars.tenant' or
-    --drop-if '$not(tenant = $vars.tenant)'.
-  - $meta fields: topic, partition, offset (decimal string), timestamp (ms|null),
-    timestampType (\"createTime\"|\"logAppendTime\"|null), key, keyEncoding,
-    keyLength, headers ([{name,value,valueEncoding,valueLength}]),
-    valueLength (-1 for tombstones), isTombstone (boolean).
-  - $vars: immutable strict JSON object supplied via --vars.
+const LONG_ABOUT: &str = "\
+Read a range of one Kafka topic, filter and reshape JSON records, and write
+them to stdout. By default every partition is read from the beginning to the
+end captured at startup, then jkq exits. Order is kept within each partition.
+Expression and --vars values starting with @ are read from that file.";
 
-OFFSETS (-o / --offset):
-  beginning | end | <offset> | -<last_n>
-  s@<epoch_ms | ISO-8601 | -duration>   start timestamp (e.g. s@2026-01-02T00:00:00Z, s@-1h)
-  e@<epoch_ms | ISO-8601 | -duration>   exclusive end timestamp (durations: ms, s, m, h, d)
+const AFTER_HELP: &str = "\
+Pipeline: keep/drop → tombstone-if/-unless → project → output
+Exit: 0 done, 1 runtime error, 2 usage/config/compile error, 130/143 signal";
 
-FORMAT PLACEHOLDERS (-f / --payload-format):
-  %t topic  %p partition  %o offset  %T timestamp_ms (-1)  %a action
-  %k key    %K key_len (-1)  %h headers  %% literal %
-  %s post-transform payload  %S payload_len (-1 tombstone)  %L source_len  %R 4B BE len
+const AFTER_LONG_HELP: &str = "\
+Pipeline:
+  1. --keep-if and --drop-if, in command-line order; the first trigger drops.
+  2. --tombstone-if and --tombstone-unless, in command-line order; the first
+     trigger tombstones (or drops with --drop-tombstones).
+  3. --project reshapes surviving records; otherwise exact source bytes pass.
+  Kafka tombstones skip payload predicates and --project; predicates that
+  read only $meta also evaluate on them. Split a mixed predicate to filter
+  tombstones by metadata too:
+    --keep-if '$meta.key = \"user-42\"' --keep-if 'status = \"active\"'
+  --defer-json skips JSON validation before metadata drops and lets
+  tombstones evaluate payload expressions with absent input.
 
-EXAMPLES:
-  # All records (including tombstones) for one key on a compacted topic:
+JSONata:
+  Predicates must return true or false; missing != \"x\" is false, so prefer
+  positive checks such as --keep-if 'tenant = $vars.tenant'.
+  $meta: topic, partition, offset (decimal string), timestamp (ms|null),
+  timestampType, key, keyEncoding, keyLength,
+  headers ([{name,value,valueEncoding,valueLength}]), valueLength (-1 for
+  tombstones), isTombstone. $vars: the --vars object.
+
+Offsets (-o):
+  beginning | end | N | -N (N before the end)
+  s@TIME   start at the first record at or after TIME
+  e@TIME   exclusive end timestamp
+  TIME is epoch milliseconds, ISO 8601, or -DURATION (ms, s, m, h, d)
+
+Format placeholders (-f, --payload-format):
+  %t topic  %p partition  %o offset  %T timestamp ms (-1)  %a action
+  %k key  %K key length (-1)  %h headers  %% literal %
+  %s post-transform payload  %S payload length (-1 tombstone)
+  %L source length  %R 4-byte big-endian payload length
+
+Examples:
+  # Bounded export of a topic as NDJSON
+  jkq -b localhost:9092 -t events > events.ndjson
+  # All records, tombstones included, for one key on a compacted topic
   jkq -b localhost:9092 -t users --keep-if '$meta.key = \"user-42\"' -J
-
-  # Filter by key (including tombstones) and project non-tombstone payloads:
-  jkq -b localhost:9092 -t users \\
-    --keep-if '$meta.key = \"user-42\"' --project '{\"id\": id, \"email\": email}' -J
-
-  # Last hour of production events without tombstones:
+  # Policy tombstoning with $vars, binary framed
+  jkq -b localhost:9092 -t events --vars @policy.json \\
+    --tombstone-if '$lookup($vars.blacklist, tenant) = true' -f '%K\\t%k%R%s'
+  # Last hour of production events without tombstones
   jkq -b localhost:9092 -t events -o s@-1h --drop-tombstones \\
     --keep-if 'environment = \"production\"'
-";
+  # Tail new records forever
+  jkq -b localhost:9092 -t events -o end --follow -u
+
+Exit: 0 done, 1 runtime error, 2 usage/config/compile error, 130/143 signal";
 
 #[derive(Debug, Parser)]
 #[command(
     version,
-    about = "Filter and transform JSON records from directly assigned Kafka partitions",
-    after_long_help = LONG_HELP
+    about = ABOUT,
+    long_about = LONG_ABOUT,
+    override_usage = "jkq -b BROKERS -t TOPIC [OPTIONS]",
+    after_help = AFTER_HELP,
+    after_long_help = AFTER_LONG_HELP,
+    disable_help_flag = true,
+    disable_version_flag = true,
+    max_term_width = 100
 )]
 pub struct RawCli {
-    /// Comma-separated bootstrap broker list
-    #[arg(short = 'b', long)]
+    /// Bootstrap servers (or bootstrap.servers in -F/-X)
+    #[arg(short = 'b', long, value_name = "LIST", help_heading = SOURCE)]
     brokers: Option<String>,
-    /// Kafka topic to consume
-    #[arg(short = 't', long)]
+    /// Topic to read
+    #[arg(short = 't', long, value_name = "TOPIC", help_heading = SOURCE)]
     topic: String,
-    /// Partitions to consume; defaults to all topic partitions
-    #[arg(short = 'p', long = "partition", allow_negative_numbers = true)]
+    /// Partitions, e.g. 0,2,4-7; repeatable [default: all]
+    #[arg(
+        short = 'p',
+        long = "partition",
+        value_name = "SET",
+        allow_negative_numbers = true,
+        help_heading = SOURCE
+    )]
     partitions: Vec<String>,
-    /// Start position or s@/e@ timestamp boundary
-    #[arg(short = 'o', long = "offset", allow_hyphen_values = true)]
+    /// beginning|end|N|-N|s@TIME, and end e@TIME [default: beginning]
+    #[arg(
+        short = 'o',
+        long = "offset",
+        value_name = "POS",
+        allow_hyphen_values = true,
+        help_heading = SOURCE
+    )]
     offsets: Vec<String>,
-    /// Exclusive end offset for every assigned partition
-    #[arg(long, allow_hyphen_values = true)]
+    /// Exclusive end offset for every partition
+    #[arg(long, value_name = "N", allow_hyphen_values = true, help_heading = SOURCE)]
     end_offset: Option<i64>,
-    /// Maximum admitted input records
-    #[arg(short = 'c', long)]
-    count: Option<u64>,
-    /// Maximum admitted input records per partition
-    #[arg(long, conflicts_with = "count")]
-    count_per_partition: Option<u64>,
     /// Stop at each partition's current end, not the startup end
-    #[arg(short = 'e', long)]
+    #[arg(short = 'e', long, help_heading = SOURCE)]
     exit_at_end: bool,
     /// Never stop; keep reading new records
-    #[arg(long, conflicts_with_all = ["exit_at_end", "end_offset", "range_sharding"])]
+    #[arg(
+        long,
+        conflicts_with_all = ["exit_at_end", "end_offset", "range_sharding"],
+        help_heading = SOURCE
+    )]
     follow: bool,
+    /// Stop after reading N records (counted before filtering)
+    #[arg(short = 'c', long, value_name = "N", help_heading = SOURCE)]
+    count: Option<u64>,
+    /// Stop each partition after reading N records
+    #[arg(long, value_name = "N", conflicts_with = "count", help_heading = SOURCE)]
+    count_per_partition: Option<u64>,
+    /// Drop tombstones, read from Kafka or generated
+    #[arg(long, help_heading = SELECTION)]
+    drop_tombstones: bool,
     #[command(flatten)]
     predicates: PredicateArgs,
-    /// Drop source and predicate-generated tombstones before projection
-    #[arg(long)]
-    drop_tombstones: bool,
-    /// Prepare JSON only when reached expressions or output require it; inspect source tombstones
-    #[arg(long)]
-    defer_json: bool,
-    /// Project each surviving record with this JSONata expression
-    #[arg(long, value_name = "EXPR")]
+    /// Replace the payload with EXPR's JSON result
+    #[arg(long, value_name = "EXPR", help_heading = SELECTION)]
     project: Option<String>,
-    /// Strict JSON object available as $vars
-    #[arg(long, value_name = "OBJECT|@PATH")]
+    /// JSON object bound as $vars
+    #[arg(long, value_name = "OBJECT|@PATH", help_heading = SELECTION)]
     vars: Option<String>,
-    /// Build each non-tombstone payload before final -f formatting
-    #[arg(long, value_name = "FORMAT", conflicts_with = "json_envelope")]
-    payload_format: Option<String>,
-    /// Format output with kcat-compatible placeholders
+    /// Parse JSON only when needed; tombstones see absent input
+    #[arg(long, help_heading = SELECTION)]
+    defer_json: bool,
+    /// kcat placeholders %t %p %o %T %k %K %h %s %S %R %L %a
     #[arg(
         short = 'f',
         long,
+        value_name = "FMT",
         default_value = "%s\\n",
-        conflicts_with = "json_envelope"
+        conflicts_with = "json_envelope",
+        help_heading = OUTPUT
     )]
     format: String,
-    /// Emit a binary-safe jkq JSON envelope instead of -f output
-    #[arg(short = 'J', long, conflicts_with = "format")]
+    /// Build the payload from placeholders before -f
+    #[arg(
+        long,
+        value_name = "FMT",
+        conflicts_with = "json_envelope",
+        help_heading = OUTPUT
+    )]
+    payload_format: Option<String>,
+    /// One JSON object per record (jkq schema, not kcat's)
+    #[arg(short = 'J', long, conflicts_with = "format", help_heading = OUTPUT)]
     json_envelope: bool,
-    /// Payload representation for -J envelopes
+    /// Payload as a string or embedded JSON
     #[arg(
         long,
         value_enum,
-        value_name = "MODE",
+        value_name = "string|json",
         default_value = "string",
-        requires = "json_envelope"
+        hide_possible_values = true,
+        requires = "json_envelope",
+        help_heading = OUTPUT
     )]
     envelope_payload: EnvelopePayload,
-    /// -J timestamps as Unix milliseconds or UTC ISO 8601 strings
+    /// Envelope timestamps
     #[arg(
         long,
         value_enum,
-        value_name = "FORMAT",
+        value_name = "ms|iso8601",
         default_value = "ms",
-        requires = "json_envelope"
+        hide_possible_values = true,
+        requires = "json_envelope",
+        help_heading = OUTPUT
     )]
     timestamp_format: RawTimestampFormat,
-    /// Flush stdout after every output record
-    #[arg(short = 'u', long)]
+    /// Flush after every record
+    #[arg(short = 'u', long, help_heading = OUTPUT)]
     unbuffered: bool,
-    /// Write final statistics to stderr
-    #[arg(long)]
-    stats: bool,
-    /// Write periodic statistics, for example 500ms, 5s, 1m, 1h, or 1d
-    #[arg(long, value_parser = parse_duration)]
-    stats_interval: Option<Duration>,
-    /// Suppress non-error diagnostics
-    #[arg(short = 'q', long)]
-    quiet: bool,
-    /// Number of Kafka consumers
-    #[arg(long, default_value_t = 1)]
-    consumers: usize,
-    /// Split bounded partition ranges across consumers; requires --unordered
-    #[arg(long)]
-    range_sharding: bool,
-    /// Emit records in completion order
-    #[arg(long)]
-    unordered: bool,
-    /// JSON worker threads, or auto
-    #[arg(long, value_name = "N", default_value = "auto", value_parser = parse_threads)]
-    threads: WorkerThreads,
-    /// Maximum admitted records awaiting ordered drain
-    #[arg(long, default_value_t = DEFAULT_MAX_INFLIGHT_RECORDS)]
-    max_inflight_records: usize,
-    /// Owned source-byte admission budget; supports KiB, MiB, and GiB
-    #[arg(long, default_value = DEFAULT_MAX_INFLIGHT_BYTES, value_parser = parse_size)]
-    max_inflight_bytes: usize,
-    /// Maximum admitted records per partition
-    #[arg(long, default_value_t = DEFAULT_MAX_INFLIGHT_PER_PARTITION)]
-    max_inflight_per_partition: usize,
-    /// Policy for malformed non-tombstone payloads
-    #[arg(long, value_enum)]
+    /// [default: fail]
+    ///
+    /// Naming any policy also validates JSON when nothing else reads it.
+    #[arg(
+        long,
+        value_enum,
+        value_name = "fail|drop|tombstone|pass",
+        hide_possible_values = true,
+        help_heading = ERRORS
+    )]
     on_invalid_json: Option<RawInvalidJsonPolicy>,
-    /// Policy for JSONata predicate or projection failures
-    #[arg(long, value_enum, default_value_t = RawEvaluationPolicy::Fail)]
+    #[arg(
+        long,
+        value_enum,
+        value_name = "fail|drop|tombstone",
+        default_value_t = RawEvaluationPolicy::Fail,
+        hide_possible_values = true,
+        help_heading = ERRORS
+    )]
     on_eval_error: RawEvaluationPolicy,
-    /// Policy for recoverable Kafka record errors
-    #[arg(long, value_enum, default_value_t = KafkaErrorPolicy::Fail)]
+    #[arg(
+        long,
+        value_enum,
+        value_name = "fail|skip",
+        default_value_t = KafkaErrorPolicy::Fail,
+        hide_possible_values = true,
+        help_heading = ERRORS
+    )]
     on_kafka_error: KafkaErrorPolicy,
-    /// Librdkafka key=value configuration file
-    #[arg(short = 'F', long)]
+    /// Kafka consumers polling in parallel
+    #[arg(long, value_name = "N", default_value_t = 1, help_heading = RUNTIME)]
+    consumers: usize,
+    /// Split each range across consumers (needs --unordered)
+    #[arg(long, help_heading = RUNTIME)]
+    range_sharding: bool,
+    /// Emit in completion order
+    #[arg(long, help_heading = RUNTIME)]
+    unordered: bool,
+    /// JSON worker threads
+    #[arg(
+        long,
+        value_name = "N",
+        default_value = "auto",
+        value_parser = parse_threads,
+        help_heading = RUNTIME
+    )]
+    threads: WorkerThreads,
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = DEFAULT_MAX_INFLIGHT_RECORDS,
+        help_heading = RUNTIME
+    )]
+    max_inflight_records: usize,
+    /// Source bytes admitted, not RSS
+    #[arg(
+        long,
+        value_name = "SIZE",
+        default_value = DEFAULT_MAX_INFLIGHT_BYTES,
+        value_parser = parse_size,
+        help_heading = RUNTIME
+    )]
+    max_inflight_bytes: usize,
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = DEFAULT_MAX_INFLIGHT_PER_PARTITION,
+        help_heading = RUNTIME
+    )]
+    max_inflight_per_partition: usize,
+    /// Final counters on stderr
+    #[arg(long, help_heading = RUNTIME)]
+    stats: bool,
+    /// Periodic counters, e.g. 5s
+    #[arg(
+        long,
+        value_name = "DURATION",
+        value_parser = parse_duration,
+        help_heading = RUNTIME
+    )]
+    stats_interval: Option<Duration>,
+    /// Only errors on stderr
+    #[arg(short = 'q', long, help_heading = RUNTIME)]
+    quiet: bool,
+    /// librdkafka key=value file (no implicit discovery)
+    #[arg(short = 'F', long, value_name = "PATH", help_heading = KAFKA)]
     config: Option<PathBuf>,
-    /// Librdkafka key=value property; repeatable
-    #[arg(short = 'X', long = "property")]
+    /// librdkafka property; repeatable, later wins
+    #[arg(short = 'X', long = "property", value_name = "KEY=VALUE", help_heading = KAFKA)]
     properties: Vec<String>,
-    /// Validate local configuration and exit without connecting
-    #[arg(long)]
+    /// Validate everything locally, do not connect
+    #[arg(long, help_heading = KAFKA)]
     check: bool,
+    /// Help (--help adds pipeline, offsets and examples)
+    #[arg(short = 'h', long, action = ArgAction::Help, help_heading = KAFKA)]
+    help: Option<bool>,
+    /// Version
+    #[arg(short = 'V', long, action = ArgAction::Version, help_heading = KAFKA)]
+    version: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -259,16 +352,16 @@ struct PredicateArgs {
 
 const DROP_PREDICATES: &[(&str, &str, bool, &str)] = &[
     (
-        "drop_if",
-        "drop-if",
-        true,
-        "Drop records when this JSONata predicate returns Boolean true; repeatable",
-    ),
-    (
         "keep_if",
         "keep-if",
         false,
-        "Keep only records where this JSONata predicate returns Boolean true (drops on false); repeatable",
+        "Keep records where EXPR is true; repeatable",
+    ),
+    (
+        "drop_if",
+        "drop-if",
+        true,
+        "Drop records where EXPR is true; repeatable",
     ),
 ];
 
@@ -277,13 +370,13 @@ const TOMBSTONE_PREDICATES: &[(&str, &str, bool, &str)] = &[
         "tombstone_if",
         "tombstone-if",
         true,
-        "Tombstone records when this JSONata predicate returns Boolean true; repeatable",
+        "Emit a tombstone where EXPR is true; repeatable",
     ),
     (
         "tombstone_unless",
         "tombstone-unless",
         false,
-        "Tombstone records when this JSONata predicate returns Boolean false; repeatable",
+        "Emit a tombstone where EXPR is false; repeatable",
     ),
 ];
 
@@ -297,7 +390,8 @@ impl Args for PredicateArgs {
                     .num_args(1)
                     .action(ArgAction::Append)
                     .value_parser(clap::value_parser!(String))
-                    .help(help),
+                    .help(help)
+                    .help_heading(SELECTION),
             );
         }
         command
@@ -1767,43 +1861,63 @@ mod tests {
     }
 
     #[test]
-    fn help_describes_assignment_runtime_limits_and_output_modes() {
-        let help = RawCli::command().render_long_help().to_string();
-        assert!(help.contains("Partitions to consume; defaults to all topic partitions"));
-        assert!(help.contains("Maximum admitted input records per partition"));
-        assert!(help.contains("Validate local configuration and exit without connecting"));
-        assert!(help.contains("Owned source-byte admission budget; supports KiB, MiB, and GiB"));
-        assert!(help.contains("Number of Kafka consumers"));
-        assert!(help.contains("--consumers <CONSUMERS>"));
-        assert!(!help.contains("--jobs"));
-        assert!(help.contains("--threads <N>"));
-        assert!(help.contains("[default: auto]"));
-        for flag in [
-            "--drop-if",
-            "--keep-if",
-            "--tombstone-if",
-            "--tombstone-unless",
+    fn help_groups_options_and_states_pipeline_and_exit_codes() {
+        let short = RawCli::command().render_help().to_string();
+        let long = RawCli::command().render_long_help().to_string();
+        assert!(short.contains("Usage: jkq -b BROKERS -t TOPIC [OPTIONS]"));
+        let mut position = 0;
+        for heading in [
+            "Source and range:",
+            "Selection and actions (JSONata; predicates must return true or false):",
+            "Output:",
+            "Errors (per record):",
+            "Runtime:",
+            "Kafka configuration:",
         ] {
-            assert!(help.contains(&format!("{flag} <EXPR>")));
+            let found = short[position..]
+                .find(heading)
+                .unwrap_or_else(|| panic!("{heading} missing or out of order:\n{short}"));
+            position += found + heading.len();
         }
-        assert!(!help.contains("-file"));
-        assert!(help.contains("--project <EXPR>"));
-        assert!(help.contains("--vars <OBJECT|@PATH>"));
-        assert!(help.contains("TOMBSTONES & METADATA PREDICATES:"));
-        assert!(help.contains("combined metadata+payload predicate"));
-        assert!(help.contains("$meta fields:"));
-        assert!(help.contains("Drop source and predicate-generated tombstones before projection"));
-        assert!(help.contains("Strict JSON object available as $vars"));
-        assert!(help.contains("Build each non-tombstone payload before final -f formatting"));
-        assert!(help.contains("Format output with kcat-compatible placeholders"));
-        assert!(help.contains("[default: %s\\n]"));
-        assert!(help.contains("Emit a binary-safe jkq JSON envelope instead of -f output"));
-        assert!(help.contains("Payload representation for -J envelopes"));
-        assert!(help.contains("--timestamp-format <FORMAT>"));
-        assert!(help.contains("[default: ms]"));
-        assert!(help.contains("does not force JSON parsing"));
-        assert!(help.contains("forces validation and compacts pass-through payloads"));
-        assert!(help.contains("[default: string]"));
+        for line in [
+            "-p, --partition <SET>",
+            "--follow ",
+            "--keep-if <EXPR>",
+            "--tombstone-unless <EXPR>",
+            "--project <EXPR>",
+            "--vars <OBJECT|@PATH>",
+            "--envelope-payload <string|json>",
+            "--timestamp-format <ms|iso8601>",
+            "--on-kafka-error <fail|skip>",
+            "--threads <N>",
+            "[default: auto]",
+            "-h, --help",
+            "-V, --version",
+            "Pipeline: keep/drop → tombstone-if/-unless → project → output",
+            "Exit: 0 done, 1 runtime error, 2 usage/config/compile error, 130/143 signal",
+        ] {
+            assert!(short.contains(line), "{line}:\n{short}");
+        }
+        for absent in [
+            "--snapshot",
+            "--drop-unless",
+            "-file",
+            "--jobs",
+            "string|value",
+            "continue",
+        ] {
+            assert!(!long.contains(absent), "{absent}:\n{long}");
+        }
+        for section in [
+            "end captured at startup",
+            "Pipeline:\n",
+            "Offsets (-o):",
+            "Format placeholders",
+            "Examples:",
+            "--follow",
+        ] {
+            assert!(long.contains(section), "{section}:\n{long}");
+        }
     }
 
     #[test]
