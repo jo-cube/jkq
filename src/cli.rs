@@ -155,9 +155,15 @@ pub struct RawCli {
         requires = "json_envelope"
     )]
     envelope_payload: EnvelopePayload,
-    /// Format -J timestamps as UTC ISO 8601 instead of Unix milliseconds
-    #[arg(long, value_parser = ["iso8601"], requires = "json_envelope")]
-    timestamp_format: Option<String>,
+    /// -J timestamps as Unix milliseconds or UTC ISO 8601 strings
+    #[arg(
+        long,
+        value_enum,
+        value_name = "FORMAT",
+        default_value = "ms",
+        requires = "json_envelope"
+    )]
+    timestamp_format: RawTimestampFormat,
     /// Flush stdout after every output record
     #[arg(short = 'u', long)]
     unbuffered: bool,
@@ -375,6 +381,12 @@ enum RawEvaluationPolicy {
     Fail,
     Drop,
     Tombstone,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum RawTimestampFormat {
+    Ms,
+    Iso8601,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -685,10 +697,9 @@ impl RawCli {
             },
             transform,
             output,
-            timestamp_format: if self.timestamp_format.is_some() {
-                TimestampFormat::Iso8601
-            } else {
-                TimestampFormat::Milliseconds
+            timestamp_format: match self.timestamp_format {
+                RawTimestampFormat::Ms => TimestampFormat::Milliseconds,
+                RawTimestampFormat::Iso8601 => TimestampFormat::Iso8601,
             },
             errors: ErrorPolicies {
                 invalid_json,
@@ -1517,10 +1528,23 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(iso.timestamp_format, TimestampFormat::Iso8601);
+        let ms = resolve(&[
+            "jkq",
+            "-b",
+            "x",
+            "-t",
+            "t",
+            "-J",
+            "--timestamp-format",
+            "ms",
+        ])
+        .unwrap();
+        assert_eq!(ms.timestamp_format, TimestampFormat::Milliseconds);
         assert_eq!(iso.requirements(), default.requirements());
         assert_eq!(iso.needs_worker(), default.needs_worker());
         for extra in [
             vec!["--timestamp-format", "iso8601"],
+            vec!["--timestamp-format", "ms"],
             vec!["-J", "--timestamp-format", "unknown"],
             vec!["-J", "--timestamp-format"],
             vec!["-J", "--timestamp-format", "iso8601", "-f", "%T"],
@@ -1793,8 +1817,8 @@ mod tests {
         assert!(help.contains("[default: %s\\n]"));
         assert!(help.contains("Emit a binary-safe jkq JSON envelope instead of -f output"));
         assert!(help.contains("Payload representation for -J envelopes"));
-        assert!(help.contains("--timestamp-format <TIMESTAMP_FORMAT>"));
-        assert!(help.contains("[possible values: iso8601]"));
+        assert!(help.contains("--timestamp-format <FORMAT>"));
+        assert!(help.contains("[default: ms]"));
         assert!(help.contains("does not force JSON parsing"));
         assert!(help.contains("forces validation and compacts pass-through payloads"));
         assert!(help.contains("[default: string]"));
