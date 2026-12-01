@@ -692,8 +692,9 @@ used by the run.
 
 `--stats` writes a cumulative `jkq: stats total` report to stderr.
 `--stats-interval` also writes `jkq: stats window` reports containing only the
-activity since the previous report; it accepts positive integer durations such
-as `500ms`, `5s`, and `1m`. Supplying an interval implies the final cumulative
+activity since the previous report; it accepts positive integer durations with
+the same units as `s@-...` offsets: `ms`, `s`, `m`, `h`, or `d`, such as
+`500ms`, `5s`, or `1h`. Supplying an interval implies the final cumulative
 report. `-q, --quiet` suppresses non-error diagnostics but not explicitly
 requested statistics.
 

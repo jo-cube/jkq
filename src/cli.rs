@@ -170,7 +170,7 @@ pub struct RawCli {
     /// Write final statistics to stderr
     #[arg(long)]
     stats: bool,
-    /// Write periodic statistics, for example 500ms, 5s, or 1m
+    /// Write periodic statistics, for example 500ms, 5s, 1m, 1h, or 1d
     #[arg(long, value_parser = parse_duration)]
     stats_interval: Option<Duration>,
     /// Suppress non-error diagnostics
@@ -819,7 +819,7 @@ fn resolve_offsets(
 
 fn parse_timestamp_millis(value: &str, label: &str) -> Result<i64, String> {
     if let Some(relative) = value.strip_prefix('-') {
-        let duration = parse_relative_duration(relative).map_err(|_| {
+        let duration = parse_duration(relative).map_err(|_| {
             format!(
                 "{label} must be Unix epoch milliseconds, RFC 3339/ISO 8601, or a relative duration (for example -1h or -5m)"
             )
@@ -851,7 +851,7 @@ fn parse_timestamp_millis(value: &str, label: &str) -> Result<i64, String> {
     ))
 }
 
-fn parse_relative_duration(value: &str) -> Result<Duration, String> {
+fn parse_duration(value: &str) -> Result<Duration, String> {
     let (number, multiplier) = if let Some(value) = value.strip_suffix("ms") {
         (value, 1_u64)
     } else if let Some(value) = value.strip_suffix('s') {
@@ -903,26 +903,6 @@ fn parse_config(source: &str) -> Result<BTreeMap<String, String>, String> {
         properties.insert(key.to_owned(), value.trim().to_owned());
     }
     Ok(properties)
-}
-
-fn parse_duration(value: &str) -> Result<Duration, String> {
-    let (number, multiplier) = if let Some(value) = value.strip_suffix("ms") {
-        (value, 1_u64)
-    } else if let Some(value) = value.strip_suffix('s') {
-        (value, 1_000)
-    } else if let Some(value) = value.strip_suffix('m') {
-        (value, 60_000)
-    } else {
-        return Err("duration must end in ms, s, or m".to_owned());
-    };
-    let number = number
-        .parse::<u64>()
-        .map_err(|_| "duration must contain a positive integer".to_owned())?;
-    let milliseconds = number
-        .checked_mul(multiplier)
-        .filter(|value| *value > 0)
-        .ok_or_else(|| "duration must be positive and representable".to_owned())?;
-    Ok(Duration::from_millis(milliseconds))
 }
 
 fn parse_threads(value: &str) -> Result<WorkerThreads, String> {
@@ -1769,6 +1749,8 @@ mod tests {
     fn sizes_and_durations_are_checked_without_dependencies() {
         assert_eq!(parse_size("2MiB").unwrap(), 2 * 1024 * 1024);
         assert_eq!(parse_duration("5s").unwrap(), Duration::from_secs(5));
+        assert_eq!(parse_duration("2h").unwrap(), Duration::from_secs(7_200));
+        assert_eq!(parse_duration("1d").unwrap(), Duration::from_secs(86_400));
         assert!(parse_size("1MB").is_err());
         assert!(parse_duration("0ms").is_err());
     }
