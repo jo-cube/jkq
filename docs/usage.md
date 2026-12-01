@@ -154,8 +154,8 @@ without supplying it evaluates as JSONata `Undefined`.
 
 For each non-tombstone input, `jkq`:
 
-1. evaluates `--drop-if`, `--drop-unless`, and `--keep-if` predicates together
-   in command-line order, dropping the record on the first trigger;
+1. evaluates `--keep-if` and `--drop-if` predicates together in command-line
+   order, dropping the record on the first trigger;
 2. evaluates `--tombstone-if` and `--tombstone-unless` predicates together in
    command-line order, tombstoning the record on the first trigger, or dropping
    it when `--drop-tombstones` is set;
@@ -164,8 +164,8 @@ For each non-tombstone input, `jkq`:
    unless `--envelope-payload value` is selected.
 
 All predicate options are repeatable. `--drop-if` and `--tombstone-if` trigger
-only on Boolean `true`; `--drop-unless`, `--keep-if`, and `--tombstone-unless`
-trigger only on Boolean `false`. Missing, null, and non-Boolean results are
+only on Boolean `true`; `--keep-if` and `--tombstone-unless` trigger only on
+Boolean `false`. Missing, null, and non-Boolean results are
 evaluation errors. Each stage stops at its first trigger, and the drop stage
 always runs before the tombstone stage. JSONata truthiness is not applied at
 this external boundary. In JSONata, comparing a missing field with `!=` (such as

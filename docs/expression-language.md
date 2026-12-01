@@ -29,7 +29,7 @@ without creating a Kafka consumer.
 For each non-tombstone input record that needs JSON, `jkq` validates the
 payload and:
 
-1. evaluates `--drop-if` and `--drop-unless` expressions together in
+1. evaluates `--keep-if` and `--drop-if` expressions together in
    command-line order, dropping the record at the first trigger;
 2. evaluates `--tombstone-if` and `--tombstone-unless` expressions together
    in command-line order, tombstoning the record at the first trigger, or
@@ -121,7 +121,7 @@ All action predicates require exactly one JSONata Boolean result:
 | Option | Triggers on |
 |---|---|
 | `--drop-if`, `--tombstone-if` | Boolean `true` |
-| `--drop-unless`, `--keep-if`, `--tombstone-unless` | Boolean `false` |
+| `--keep-if`, `--tombstone-unless` | Boolean `false` |
 
 Missing, null, numbers, strings, arrays, objects, functions, and regular
 expressions are evaluation errors governed by `--on-eval-error`; `unless` and
@@ -147,7 +147,7 @@ identical across polarities.
 
 Compile and evaluation diagnostics name the option, its file when the value
 was `@path`, and its occurrence number (plus `line:column` for compile errors),
-for example `--keep-if #1`, `--drop-unless @rules.jsonata #2`, or `--project`.
+for example `--keep-if #1`, `--drop-if @rules.jsonata #2`, or `--project`.
 
 This strict embedding boundary applies only to the final action result. Native
 JSONata effective-Boolean rules still apply inside path filters, conditionals,

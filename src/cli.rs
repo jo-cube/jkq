@@ -25,8 +25,8 @@ pub(crate) const MAX_ASSIGNED_PARTITIONS: usize = 100_000;
 
 const LONG_HELP: &str = "\
 RECORD PIPELINE:
-  1. Drop stage: --drop-if, --drop-unless, --keep-if evaluate in command-line
-     order; first match drops the record.
+  1. Drop stage: --keep-if, --drop-if evaluate in command-line order; first
+     match drops the record.
   2. Tombstone stage: --tombstone-if, --tombstone-unless evaluate in
      command-line order; first match tombstones (or drops with
      --drop-tombstones).
@@ -254,12 +254,6 @@ const DROP_PREDICATES: &[(&str, &str, bool, &str)] = &[
         "drop-if",
         true,
         "Drop records when this JSONata predicate returns Boolean true; repeatable",
-    ),
-    (
-        "drop_unless",
-        "drop-unless",
-        false,
-        "Drop records when this JSONata predicate returns Boolean false; repeatable",
     ),
     (
         "keep_if",
@@ -1001,11 +995,33 @@ mod tests {
             vec!["--follow", "--end-offset", "5"],
             vec!["--follow", "-o", "e@1000"],
             vec!["--follow", "--range-sharding", "--unordered"],
-            vec!["--snapshot"],
         ] {
             assert!(
                 resolve(&[base.as_slice(), extra.as_slice()].concat()).is_err(),
                 "{extra:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn options_replaced_by_one_spelling_are_unknown() {
+        for option in [
+            "--snapshot",
+            "--drop-unless",
+            "--drop-if-file",
+            "--drop-unless-file",
+            "--keep-if-file",
+            "--tombstone-if-file",
+            "--tombstone-unless-file",
+            "--project-file",
+            "--vars-file",
+        ] {
+            let error = RawCli::try_parse_from(["jkq", "-b", "x", "-t", "events", option, "true"])
+                .unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::UnknownArgument,
+                "{option}"
             );
         }
     }
@@ -1316,7 +1332,7 @@ mod tests {
     #[test]
     fn mixed_predicate_compile_errors_identify_the_option_occurrence() {
         for (if_flag, unless_flag, category) in [
-            ("--drop-if", "--drop-unless", "--drop-unless #2"),
+            ("--drop-if", "--keep-if", "--keep-if #2"),
             (
                 "--tombstone-if",
                 "--tombstone-unless",
@@ -1700,7 +1716,6 @@ mod tests {
         assert!(!help.contains("--jobs"));
         for flag in [
             "--drop-if",
-            "--drop-unless",
             "--keep-if",
             "--tombstone-if",
             "--tombstone-unless",

@@ -123,7 +123,7 @@ fn deferred_metadata_processes_invalid_payloads_before_payload_errors() {
             "fail",
             "--tombstone-unless",
             "id = 1",
-            "--drop-unless",
+            "--keep-if",
             "$meta.offset != '0'",
             "--drop-if",
             "id = 2",

@@ -138,7 +138,7 @@ fn repeated_predicates_short_circuit_in_command_line_order() {
 #[test]
 fn mixed_if_unless_predicates_preserve_order_and_short_circuit() {
     for (if_flag, unless_flag, action) in [
-        ("--drop-if", "--drop-unless", Action::Drop),
+        ("--drop-if", "--keep-if", Action::Drop),
         ("--tombstone-if", "--tombstone-unless", Action::Tombstone),
     ] {
         for (first, value, later) in [
@@ -174,7 +174,7 @@ fn mixed_if_unless_predicates_preserve_order_and_short_circuit() {
     let stages = cli_plan(&[
         "--tombstone-unless",
         "$error('tombstone stage')",
-        "--drop-unless",
+        "--keep-if",
         "false",
     ]);
     assert_eq!(run(&stages, Some(b"{}")).unwrap(), Action::Drop);
@@ -184,7 +184,7 @@ fn mixed_if_unless_predicates_preserve_order_and_short_circuit() {
 fn predicate_polarity_uses_only_the_specified_boolean() {
     for (flag, trigger, action) in [
         ("--drop-if", true, Action::Drop),
-        ("--drop-unless", false, Action::Drop),
+        ("--keep-if", false, Action::Drop),
         ("--tombstone-if", true, Action::Tombstone),
         ("--tombstone-unless", false, Action::Tombstone),
     ] {
@@ -203,9 +203,9 @@ fn predicate_polarity_uses_only_the_specified_boolean() {
 }
 
 #[test]
-fn unless_predicates_preserve_metadata_preparation_and_tombstone_rules() {
+fn false_triggered_predicates_preserve_metadata_preparation_and_tombstone_rules() {
     for (flag, action) in [
-        ("--drop-unless", Action::Drop),
+        ("--keep-if", Action::Drop),
         ("--tombstone-unless", Action::Tombstone),
     ] {
         let eager = cli_plan(&[flag, "$meta.partition = 1"]);
@@ -265,15 +265,11 @@ fn unless_predicates_preserve_metadata_preparation_and_tombstone_rules() {
 fn mixed_predicate_errors_identify_the_option_occurrence() {
     for (arguments, category) in [
         (
-            vec![
-                "--drop-unless=true",
-                "--drop-if=false",
-                "--drop-unless=missing",
-            ],
-            "--drop-unless #2",
+            vec!["--keep-if=true", "--drop-if=false", "--keep-if=missing"],
+            "--keep-if #2",
         ),
         (
-            vec!["--drop-if=false", "--drop-unless=true", "--drop-if=missing"],
+            vec!["--drop-if=false", "--keep-if=true", "--drop-if=missing"],
             "--drop-if #2",
         ),
         (
@@ -310,7 +306,7 @@ fn action_predicates_require_boolean_results() {
     ] {
         for flag in [
             "--drop-if",
-            "--drop-unless",
+            "--keep-if",
             "--tombstone-if",
             "--tombstone-unless",
         ] {
@@ -328,7 +324,6 @@ fn action_predicates_require_boolean_results() {
 fn source_tombstones_bypass_payload_predicates_and_projection() {
     for flag in [
         "--drop-if",
-        "--drop-unless",
         "--keep-if",
         "--tombstone-if",
         "--tombstone-unless",
@@ -415,8 +410,7 @@ fn evaluation_errors_and_undefined_follow_policy() {
         .into_iter()
         .map(|projection| plan(&[], &[], Some(projection), None, false))
         .collect();
-    transforms
-        .extend(["--drop-unless", "--tombstone-unless"].map(|flag| cli_plan(&[flag, "missing"])));
+    transforms.extend(["--keep-if", "--tombstone-unless"].map(|flag| cli_plan(&[flag, "missing"])));
     for transform in transforms {
         for (policy, expected) in [
             (EvaluationPolicy::Drop, Action::Drop),
@@ -867,7 +861,7 @@ fn scalar_predicates_use_native_paths_comparisons_and_boolean_rules() {
 fn validation_precedes_short_circuit_actions_and_user_errors() {
     for (flag, trigger) in [
         ("--drop-if", "true"),
-        ("--drop-unless", "false"),
+        ("--keep-if", "false"),
         ("--tombstone-if", "true"),
         ("--tombstone-unless", "false"),
     ] {
@@ -953,7 +947,7 @@ fn predicates_require_one_complete_boolean_result() {
     ] {
         for (flag, category) in [
             ("--drop-if", "--drop-if"),
-            ("--drop-unless", "--drop-unless"),
+            ("--keep-if", "--keep-if"),
             ("--tombstone-if", "--tombstone-if"),
             ("--tombstone-unless", "--tombstone-unless"),
         ] {
