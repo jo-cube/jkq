@@ -13,7 +13,7 @@ before metadata drops and lets tombstones evaluate payload expressions or
 `--project`. See the [expression contract](docs/expression-language.md#source-metadata-and-deferred-json).
 
 ```sh
-jkq -b localhost:9092 -t events -p 0 --snapshot \
+jkq -b localhost:9092 -t events -p 0 \
   --keep-if 'environment = "production"' \
   --project '{"id": id, "total": $sum(items.price)}' \
   -f '%p\t%o\t%R%s\n'
@@ -101,10 +101,17 @@ Other platforms can build from source.
 
 ## Quick Use
 
-Consume a fixed snapshot of every current topic partition:
+Read every current topic partition from the beginning to the end captured at
+startup, then exit:
 
 ```sh
-jkq -b localhost:9092 -t events --snapshot
+jkq -b localhost:9092 -t events
+```
+
+Keep reading new records until interrupted:
+
+```sh
+jkq -b localhost:9092 -t events -o end --follow
 ```
 
 Add `--consumers 3` to poll disjoint partition subsets with three Kafka
@@ -113,21 +120,21 @@ consumers when one consumer does not saturate a multi-partition topic.
 Turn logical deletions into Kafka tombstones while preserving the key:
 
 ```sh
-jkq -b localhost:9092 -t events -p 0 --snapshot \
+jkq -b localhost:9092 -t events -p 0 \
   --tombstone-if 'deleted = true' -f '%K%k%R%s'
 ```
 
 Inspect all records (including tombstones) for one key on a compacted topic:
 
 ```sh
-jkq -b localhost:9092 -t users --snapshot \
+jkq -b localhost:9092 -t users \
   --keep-if '$meta.key = "user-42"' -J
 ```
 
 Pass a strict JSON object to every expression as `$vars`:
 
 ```sh
-jkq -b localhost:9092 -t events -p 0 --snapshot \
+jkq -b localhost:9092 -t events -p 0 \
   --vars '{"tenant":"acme","cutoff":1000}' \
   --keep-if 'tenant = $vars.tenant' \
   --project '{"id": id, "large": amount >= $vars.cutoff}'
@@ -137,7 +144,7 @@ Write metadata and the post-transform payload as newline-delimited JSON
 envelopes:
 
 ```sh
-jkq -b localhost:9092 -t events -p 0 --snapshot -J
+jkq -b localhost:9092 -t events -p 0 -J
 ```
 
 Add `--envelope-payload value` to embed the post-transform payload as JSON
@@ -150,7 +157,7 @@ Use `--payload-format` when selected source metadata must become part of the
 payload before final framing:
 
 ```sh
-jkq -b localhost:9092 -t events -p 0 --snapshot \
+jkq -b localhost:9092 -t events -p 0 \
   --payload-format '{"partition":%p,"offset":%o,"payload":%s}' \
   -f '%k\t%S\t%s\n'
 ```

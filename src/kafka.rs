@@ -231,6 +231,14 @@ impl KafkaInput {
                 }
             })
             .collect::<Vec<_>>();
+        if config.end == Some(EndPosition::Snapshot)
+            && !config.quiet
+            && ranges.iter().all(|range| range.initially_done)
+        {
+            eprintln!(
+                "jkq: no records between the start and the end captured at startup; use --follow to wait for new records"
+            );
+        }
         if config.range_sharding {
             for range in &ranges {
                 let (low, high) =
@@ -1170,7 +1178,6 @@ mod tests {
             &cluster.bootstrap_servers(),
             "-t",
             "parallel-marks",
-            "--snapshot",
         ])
         .unwrap()
         .resolve()

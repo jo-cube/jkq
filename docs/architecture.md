@@ -321,7 +321,8 @@ remain, preventing deadlock while preserving the runs-alone behavior.
 
 ## Termination and Failure
 
-Fixed ranges use exclusive end offsets. Snapshot boundaries are captured once
+Fixed ranges use exclusive end offsets. Without `-e`, `--follow`, or an
+explicit end, every range ends at a snapshot boundary captured once at startup
 and never extended. Completion means that the poller has stopped admitting the
 range and every admitted partition sequence has crossed its frontier.
 

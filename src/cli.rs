@@ -72,14 +72,14 @@ FORMAT PLACEHOLDERS (-f / --payload-format):
 
 EXAMPLES:
   # All records (including tombstones) for one key on a compacted topic:
-  jkq -b localhost:9092 -t users --snapshot --keep-if '$meta.key = \"user-42\"' -J
+  jkq -b localhost:9092 -t users --keep-if '$meta.key = \"user-42\"' -J
 
   # Filter by key (including tombstones) and project non-tombstone payloads:
-  jkq -b localhost:9092 -t users --snapshot \\
+  jkq -b localhost:9092 -t users \\
     --keep-if '$meta.key = \"user-42\"' --project '{\"id\": id, \"email\": email}' -J
 
   # Last hour of production events without tombstones:
-  jkq -b localhost:9092 -t events -o s@-1h --snapshot --drop-tombstones \\
+  jkq -b localhost:9092 -t events -o s@-1h --drop-tombstones \\
     --keep-if 'environment = \"production\"'
 ";
 
@@ -111,12 +111,12 @@ pub struct RawCli {
     /// Maximum admitted input records per partition
     #[arg(long, conflicts_with = "count")]
     count_per_partition: Option<u64>,
-    /// Exit after reaching the current end of every partition
+    /// Stop at each partition's current end, not the startup end
     #[arg(short = 'e', long)]
     exit_at_end: bool,
-    /// Capture startup high watermarks as fixed exclusive ends
-    #[arg(long)]
-    snapshot: bool,
+    /// Never stop; keep reading new records
+    #[arg(long, conflicts_with_all = ["exit_at_end", "end_offset", "range_sharding"])]
+    follow: bool,
     #[command(flatten)]
     predicates: PredicateArgs,
     /// Drop source and predicate-generated tombstones before projection
@@ -631,13 +631,13 @@ impl RawCli {
         }
 
         let (start, explicit_end) = resolve_offsets(&self.offsets, self.end_offset)?;
-        if self.snapshot && explicit_end.is_some() {
-            return Err("snapshot cannot be combined with an explicit end boundary".to_owned());
+        if self.follow && explicit_end.is_some() {
+            return Err("--follow cannot be combined with an end boundary".to_owned());
         }
-        let end = if self.snapshot {
-            Some(EndPosition::Snapshot)
-        } else {
-            explicit_end
+        let end = match explicit_end {
+            Some(end) => Some(end),
+            None if self.follow || self.exit_at_end => None,
+            None => Some(EndPosition::Snapshot),
         };
 
         if self.range_sharding {
@@ -645,9 +645,7 @@ impl RawCli {
                 return Err("--range-sharding requires --unordered".to_owned());
             }
             if end.is_none() {
-                return Err(
-                    "--range-sharding requires --snapshot or a fixed end boundary".to_owned(),
-                );
+                return Err("--range-sharding requires a fixed end boundary, not -e".to_owned());
             }
             if self.count_per_partition.is_some() {
                 return Err(
@@ -1088,6 +1086,38 @@ mod tests {
     }
 
     #[test]
+    fn cli_reads_to_the_startup_end_unless_told_to_follow_or_exit_at_end() {
+        let base = ["jkq", "-b", "localhost", "-t", "events"];
+        for (extra, end, exit_at_end) in [
+            (vec![], Some(EndPosition::Snapshot), true),
+            (vec!["-o", "end"], Some(EndPosition::Snapshot), true),
+            (vec!["-e"], None, true),
+            (vec!["--follow"], None, false),
+            (
+                vec!["--end-offset", "5"],
+                Some(EndPosition::ExclusiveOffset(5)),
+                true,
+            ),
+        ] {
+            let config = resolve(&[base.as_slice(), extra.as_slice()].concat()).unwrap();
+            assert_eq!(config.end, end, "{extra:?}");
+            assert_eq!(config.exit_at_end, exit_at_end, "{extra:?}");
+        }
+        for extra in [
+            vec!["--follow", "-e"],
+            vec!["--follow", "--end-offset", "5"],
+            vec!["--follow", "-o", "e@1000"],
+            vec!["--follow", "--range-sharding", "--unordered"],
+            vec!["--snapshot"],
+        ] {
+            assert!(
+                resolve(&[base.as_slice(), extra.as_slice()].concat()).is_err(),
+                "{extra:?}"
+            );
+        }
+    }
+
+    #[test]
     fn cli_defaults_to_all_partitions() {
         let all = resolve(&["jkq", "-b", "localhost", "-t", "events"]).unwrap();
         assert_eq!(all.partitions, None);
@@ -1115,10 +1145,10 @@ mod tests {
     fn range_sharding_requires_unordered_fixed_bounds_and_no_partition_count() {
         let base = ["jkq", "-b", "x", "-t", "events", "--range-sharding"];
         for (extra, expected) in [
-            (vec!["--snapshot"], "requires --unordered"),
+            (vec![], "requires --unordered"),
             (vec!["--unordered", "-e"], "fixed end boundary"),
             (
-                vec!["--unordered", "--snapshot", "--count-per-partition", "1"],
+                vec!["--unordered", "--count-per-partition", "1"],
                 "cannot be combined",
             ),
         ] {
@@ -1128,11 +1158,7 @@ mod tests {
                     .contains(expected)
             );
         }
-        for boundary in [
-            vec!["--snapshot"],
-            vec!["--end-offset", "100"],
-            vec!["-o", "e@1000"],
-        ] {
+        for boundary in [vec![], vec!["--end-offset", "100"], vec!["-o", "e@1000"]] {
             let config = resolve(
                 &[
                     base.as_slice(),
@@ -1153,7 +1179,6 @@ mod tests {
                 "-t",
                 "events",
                 "--unordered",
-                "--snapshot",
                 "--consumers",
                 "4"
             ])
@@ -1240,7 +1265,7 @@ mod tests {
                 "t",
                 "-p",
                 "0",
-                "--snapshot",
+                "--follow",
                 "--end-offset",
                 "1",
             ],

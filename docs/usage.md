@@ -43,11 +43,11 @@ partitions, and each partition has one consumer for the complete run.
 
 For bounded scans with too few partitions to use the requested consumers,
 `--range-sharding` splits each partition's offset interval into disjoint
-half-open subranges. It requires `--unordered` and `--snapshot` or a fixed end
-boundary. Ordered runs retain their existing behavior.
+half-open subranges. It requires `--unordered` and a fixed end: the default
+startup end, `--end-offset`, or `e@...`; not `-e` or `--follow`. Ordered runs retain their existing behavior.
 
 ```sh
-jkq -b localhost:9092 -t events -p 0 --snapshot \
+jkq -b localhost:9092 -t events -p 0 \
   --range-sharding --unordered --consumers 4 -f '%p:%o:%s\n'
 ```
 
@@ -81,33 +81,41 @@ The default start is `beginning`. `-o, --offset` accepts:
 A successful timestamp lookup with no matching record resolves to the current
 high watermark. A failed partition lookup is a startup error, even with
 `--on-kafka-error continue`. Absolute offsets are passed directly to Kafka.
-When a fixed end or snapshot is at or before the start, the partition is an
-empty range and completes without polling. Otherwise, an unavailable start is
+When a fixed end is at or before the start, the partition is an empty range
+and completes without polling. Otherwise, an unavailable start is
 reported if Kafka rejects it; `jkq` does not reset it to the beginning or end.
 
-`--end-offset <offset>` sets an exclusive offset end for every assigned
-partition. It cannot be combined with `e@...`.
+By default jkq is bounded: it captures each partition's high watermark at
+startup as a fixed exclusive end (the snapshot boundary), reads up to it, and
+exits. Records appended after capture are not included. If every partition's
+captured range is empty, for example with `-o end`, jkq exits at once and
+prints a one-line hint on stderr suggesting `--follow` (`-q` silences it).
 
-Termination controls:
+End controls (at most one end applies):
+
+- `--end-offset <offset>` sets an exclusive offset end for every assigned
+  partition. It cannot be combined with `e@...`.
+- `-o e@...` sets an exclusive timestamp end.
+- `-e, --exit-at-end` ends each partition at its current end when jkq reaches
+  it, rather than the end captured at startup, so records appended while jkq
+  reads are included.
+- `--follow` never ends; jkq keeps reading new records until interrupted. It
+  cannot be combined with `-e`, `--end-offset`, `e@...`, or `--range-sharding`.
+
+Count limits apply with any end:
 
 - `-c, --count <n>` stops after admitting `n` input records across all
   partitions. Tombstones and records later dropped still count.
 - `--count-per-partition <n>` stops each partition after admitting `n` input
   records from that partition. It cannot be combined with `--count`; tombstones
   and records later dropped still count.
-- `-e, --exit-at-end` exits after all partitions reach their current ends and
-  admitted work drains.
-- `--snapshot` captures each startup high watermark as a fixed exclusive end.
-  Records appended after capture are not included.
-- An explicit end or snapshot implies `--exit-at-end`.
 
-`--snapshot` cannot be combined with an explicit end. All start and end
-positions apply to every assigned partition.
+All start and end positions apply to every assigned partition.
 
 An explicit end ahead of the current log waits until the delivered partition EOF
 or a record reaches that exclusive boundary. EOF uses the offset carried by the
 Kafka event, so later appends cannot make an earlier EOF finish the range.
-With `isolation.level=read_committed`, snapshot ends are queried at the last
+With `isolation.level=read_committed`, startup ends are queried at the last
 stable offset and exclude open transactions. An explicit end beyond that offset
 can wait until a transaction commits or aborts. Ranges are offset boundaries,
 not wall-clock deadlines.
@@ -117,7 +125,7 @@ not wall-clock deadlines.
 Transform options are compiled before consumption:
 
 ```sh
-jkq -b localhost:9092 -t events -p 0 --snapshot \
+jkq -b localhost:9092 -t events -p 0 \
   --vars '{"tenant":"acme","cutoff":1000,"statuses":["open","pending"]}' \
   --keep-if 'tenant = $vars.tenant and status in $vars.statuses' \
   --tombstone-if 'deleted = true' \
@@ -185,7 +193,7 @@ that field; prefer positive filters like `--keep-if 'tenant = "acme"'` or
   checks into separate flags when you want tombstones filtered by metadata too:
 
 ```sh
-jkq -b localhost:9092 -t users --snapshot \
+jkq -b localhost:9092 -t users \
   --keep-if '$meta.key = "user-42"' \
   --keep-if 'status = "active"' \
   --project '{"id": id, "status": status}' -J
@@ -209,7 +217,7 @@ precedence. This mode changes validation and error ordering; see
 for field encodings, absent-input semantics, and error-policy details.
 
 ```sh
-jkq -b localhost:9092 -t events --snapshot --defer-json \
+jkq -b localhost:9092 -t events --defer-json \
   --drop-if '$meta.partition = 2' \
   --project '{"offset": $meta.offset, "bytes": $meta.valueLength}'
 ```
@@ -274,7 +282,7 @@ non-tombstone action before `-f` writes the record. It accepts the same
 placeholders and escapes as `-f`:
 
 ```sh
-jkq -b localhost:9092 -t events -p 0 --snapshot \
+jkq -b localhost:9092 -t events -p 0 \
   --payload-format '{"partition":%p,"offset":%o,"payload":%s}' \
   -f '%k\t%S\t%s\n' \
   | pbl apply events --format kcat
@@ -411,7 +419,7 @@ ssl.key.location=/path/to/client.key
 ```
 
 ```sh
-jkq -F kafka.properties -t events -p 0 --snapshot
+jkq -F kafka.properties -t events -p 0
 ```
 
 The official build includes TLS and client certificates through vendored
@@ -531,7 +539,7 @@ This predicate computes the key once, tombstones blacklisted records, lets the
 whitelist override the blacklist, and passes records in neither set:
 
 ```sh
-jkq -F kafka.properties -t events -p 0-31 --snapshot \
+jkq -F kafka.properties -t events -p 0-31 \
   --vars-file policy.json \
   --tombstone-if '(
     $key := tenant & ":" & account;
@@ -611,7 +619,7 @@ limits a multi-partition run, increase `--consumers` while keeping the existing
 worker pool and output writer:
 
 ```sh
-jkq -F kafka.properties -t events -p 0-23 --consumers 3 --snapshot \
+jkq -F kafka.properties -t events -p 0-23 --consumers 3 \
   -f '%R%s' > records.bin
 ```
 
