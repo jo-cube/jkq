@@ -559,7 +559,7 @@ mod tests {
         }
         for processing in [
             vec![],
-            vec!["--on-invalid-json", "pass"],
+            vec!["--validate-json", "--on-invalid-json", "pass"],
             vec!["--project", "id", "--on-invalid-json", "pass"],
         ] {
             let base = [
@@ -669,6 +669,7 @@ mod tests {
             "--unordered",
             "--consumers",
             "4",
+            "--validate-json",
             "--on-invalid-json",
             "fail",
             "--max-inflight-records",

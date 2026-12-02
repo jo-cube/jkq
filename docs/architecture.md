@@ -196,10 +196,12 @@ and missing-value behavior.
 Metadata gates evaluate with absent input before source tombstone handling or
 JSON validation. Source tombstones are dropped by `--drop-tombstones` or
 emitted unchanged, skipping all payload stages. Generated tombstones follow
-the chosen predicate or error policy. Identity transforms bypass parsing unless
-`--on-invalid-json` is supplied or a JSON-payload envelope is requested.
+the chosen predicate or error policy. After gates and source tombstone handling, payload stages, JSON-payload
+envelopes, or `--validate-json` require one payload validation. Error policies
+choose an action on failure and never enable validation. Other plans bypass
+payload parsing.
 
-### Metadata and Deferred Preparation
+### Metadata Gates and Payload Preparation
 
 Worker scheduling depends on evaluation/output requirements, not on JSON
 preparation. Every worker plan retains the same ordered completion path,
@@ -228,8 +230,8 @@ Metadata gates require jx's conservative `InputDependency::Independent` proof
 at startup. This check never changes a payload predicate's scope: payload
 stages always skip source tombstones. Gates use fresh absent-input evaluation
 bindings and the same strict Boolean/error-policy path as payload predicates.
-`--defer-json` delays non-tombstone payload validation until a reached
-expression may require input. Prepared projections retain
+All payload stages start after validation, including input-independent
+payload expressions. Prepared projections retain
 `PreparedInput::write_json` and its complete-result serialization. There is one
 worker action flow and no poller-side filtering or payload-copy omission.
 

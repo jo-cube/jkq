@@ -50,11 +50,11 @@ Pipeline:
      JSON. Only $meta and $vars are bound; all gates must return true.
   2. Source tombstones are dropped with --drop-tombstones, otherwise emitted
      unchanged; they skip JSON validation, payload predicates and --project.
-  3. JSON is validated when a payload stage or JSON-payload envelope needs it.
+  3. JSON is validated once when a payload stage, JSON-payload envelope, or
+     --validate-json needs it. --on-invalid-json selects the failure policy.
   4. --keep-if/--drop-if run in command-line order, then --tombstone-if, then
      --tombstone-unless; the first trigger wins.
   5. --project reshapes surviving records; otherwise exact source bytes pass.
-  --defer-json delays validation until a reached expression needs input.
 
 JSONata:
   Predicates must return true or false; missing != \"x\" is false, so prefer
@@ -162,9 +162,9 @@ pub struct RawCli {
     /// JSON object bound as $vars
     #[arg(long, value_name = "OBJECT|@PATH", help_heading = SELECTION)]
     vars: Option<String>,
-    /// Parse JSON only when needed; tombstones see absent input
+    /// Validate JSON even when no payload stage needs it
     #[arg(long, help_heading = SELECTION)]
-    defer_json: bool,
+    validate_json: bool,
     /// kcat placeholders %t %p %o %T %k %K %h %s %S %R %L %a
     #[arg(
         short = 'f',
@@ -212,8 +212,6 @@ pub struct RawCli {
     #[arg(short = 'u', long, help_heading = OUTPUT)]
     unbuffered: bool,
     /// [default: fail]
-    ///
-    /// Naming any policy also validates JSON when nothing else reads it.
     #[arg(
         long,
         value_enum,
@@ -677,8 +675,7 @@ impl RawCli {
                 "--envelope-payload json cannot be combined with --on-invalid-json pass".to_owned(),
             );
         }
-        let force_json_validation = !self.defer_json
-            && (self.on_invalid_json.is_some() || envelope_payload == EnvelopePayload::Json);
+        let force_json_validation = self.validate_json || envelope_payload == EnvelopePayload::Json;
         let invalid_json = match self.on_invalid_json.unwrap_or(RawInvalidJsonPolicy::Fail) {
             RawInvalidJsonPolicy::Fail => InvalidJsonPolicy::Fail,
             RawInvalidJsonPolicy::Drop => InvalidJsonPolicy::Drop,
@@ -724,7 +721,7 @@ impl RawCli {
             .project
             .map(|value| read_value("project", value))
             .transpose()?;
-        let mut transform = build_plan(
+        let transform = build_plan(
             &metadata_gates,
             &drops,
             &tombstones,
@@ -735,7 +732,6 @@ impl RawCli {
                 .map(|variables| variables.source.as_str()),
             force_json_validation,
         )?;
-        transform.defer_json = self.defer_json;
         let output = if self.json_envelope {
             OutputPlan::Envelope(envelope_payload)
         } else {
@@ -1131,6 +1127,7 @@ mod tests {
     #[test]
     fn options_replaced_by_one_spelling_are_unknown() {
         for option in [
+            "--defer-json",
             "--snapshot",
             "--drop-unless",
             "--drop-if-file",
@@ -1529,18 +1526,9 @@ mod tests {
     }
 
     #[test]
-    fn deferred_mode_separates_workers_json_and_metadata_requirements() {
-        let identity = resolve(&[
-            "jkq",
-            "-b",
-            "x",
-            "-t",
-            "t",
-            "--defer-json",
-            "--on-invalid-json",
-            "fail",
-        ])
-        .unwrap();
+    fn metadata_gates_separate_workers_json_and_metadata_requirements() {
+        let identity =
+            resolve(&["jkq", "-b", "x", "-t", "t", "--on-invalid-json", "fail"]).unwrap();
         assert!(!identity.needs_worker());
         let metadata = resolve(&[
             "jkq",
@@ -1548,12 +1536,11 @@ mod tests {
             "x",
             "-t",
             "t",
-            "--defer-json",
-            "--project",
-            "$meta.offset",
+            "--meta-if",
+            "$meta.offset >= '0'",
         ])
         .unwrap();
-        assert!(metadata.transform.defer_json);
+        assert!(!metadata.transform.needs_json);
         assert!(metadata.needs_worker());
         assert_eq!(
             metadata.requirements(),
@@ -1569,7 +1556,7 @@ mod tests {
             "x",
             "-t",
             "t",
-            "--keep-if",
+            "--meta-if",
             "$meta.key = 'user-42'",
         ])
         .unwrap();
@@ -1606,18 +1593,17 @@ mod tests {
             "x",
             "-t",
             "t",
-            "--defer-json",
             "-J",
             "--envelope-payload",
             "json",
         ])
         .unwrap();
         assert!(value.needs_worker());
-        assert!(!value.transform.capabilities.needs_worker);
+        assert!(value.transform.needs_json);
     }
 
     #[test]
-    fn explicit_invalid_json_policy_forces_validation_on_the_identity_path() {
+    fn invalid_json_policy_does_not_force_validation_on_the_identity_path() {
         let default = resolve(&["jkq", "-b", "x", "-t", "t", "-p", "0"]).unwrap();
         assert!(!default.transform.capabilities.needs_worker);
 
@@ -1634,7 +1620,7 @@ mod tests {
                 policy,
             ])
             .unwrap();
-            assert!(explicit.transform.capabilities.needs_worker, "{policy}");
+            assert!(!explicit.needs_worker(), "{policy}");
         }
     }
 
@@ -1934,6 +1920,8 @@ mod tests {
         for line in [
             "-p, --partition <SET>",
             "--follow ",
+            "--meta-if <EXPR>",
+            "--validate-json",
             "--keep-if <EXPR>",
             "--tombstone-unless <EXPR>",
             "--project <EXPR>",
@@ -1951,6 +1939,7 @@ mod tests {
             assert!(short.contains(line), "{line}:\n{short}");
         }
         for absent in [
+            "--defer-json",
             "--snapshot",
             "--drop-unless",
             "-file",

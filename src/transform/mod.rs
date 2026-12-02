@@ -40,7 +40,6 @@ pub struct TransformPlan {
     pub projection: Option<Expression>,
     pub projection_origin: String,
     pub capabilities: PlanCapabilities,
-    pub defer_json: bool,
     metadata_bindings: Vec<bool>,
 }
 
@@ -143,7 +142,6 @@ pub fn build_plan(
         drop_tombstones,
         projection,
         projection_origin,
-        defer_json: false,
         metadata_bindings,
     })
 }

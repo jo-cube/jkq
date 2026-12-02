@@ -32,7 +32,9 @@ The stages are fixed, independent of flag order or compiler proofs:
    Only `$meta` and `$vars` are bound; every gate must return true.
 2. Source tombstones are dropped by `--drop-tombstones` or emitted unchanged,
    skipping stages 3–5.
-3. JSON is validated once when payload stages or JSON-payload envelopes need it.
+3. JSON is validated once when a payload stage, `-J --envelope-payload json`,
+   or `--validate-json` needs it. `--on-invalid-json` selects the failure policy
+   and never enables validation by itself.
 4. `--keep-if`/`--drop-if` run in command-line order, then `--tombstone-if`,
    then `--tombstone-unless`; the first trigger wins.
 5. `--project` reshapes survivors, otherwise exact source bytes pass through
@@ -81,8 +83,6 @@ Metadata gates never validate payload JSON. Their errors follow
 `--on-eval-error`, including `tombstone`, even with `--drop-tombstones`.
 Surviving source tombstones keep absent payloads and skip all payload stages.
 For metadata-only output over arbitrary bytes, use `-f '%p:%o:%L\n'`.
-`--defer-json` delays validation within non-tombstone payload stages until a
-reached expression may need input; JSON-payload envelopes validate survivors.
 JSON null, empty bytes, and Kafka tombstones remain distinct.
 
 ## Action Predicates

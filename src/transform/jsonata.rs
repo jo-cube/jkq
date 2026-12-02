@@ -1,7 +1,7 @@
 use std::{cell::LazyCell, fmt, mem};
 
 use jx::{
-    Evaluation, EvaluationOptions, Expression, InputDependency, InputPlan, PreparedInput, RawJson,
+    Evaluation, EvaluationOptions, Expression, InputPlan, PreparedInput, RawJson,
     execution::Workspace,
 };
 
@@ -132,12 +132,11 @@ impl<'a> Worker<'a> {
                 }));
             }
             let payload = source.as_deref();
-            let mut workspace = Some(&mut self.workspace);
-            let mut input = if !self.plan.defer_json && self.plan.needs_json {
+            let input = if self.plan.needs_json || self.embeds_json {
                 payload
                     .map(|bytes| {
                         self.input_plan
-                            .prepare_with_workspace(bytes, workspace.take().expect("workspace"))
+                            .prepare_with_workspace(bytes, &mut self.workspace)
                     })
                     .transpose()
                     .map_err(|error| TransformError::InvalidJson(error.to_string()))?
@@ -159,17 +158,6 @@ impl<'a> Worker<'a> {
                 .enumerate()
             {
                 let index = index + self.plan.metadata_gates.len();
-                if input.is_none()
-                    && expression.input_dependency() == InputDependency::MayRequireInput
-                {
-                    input = payload
-                        .map(|bytes| {
-                            self.input_plan
-                                .prepare_with_workspace(bytes, workspace.take().expect("workspace"))
-                        })
-                        .transpose()
-                        .map_err(|error| TransformError::InvalidJson(error.to_string()))?;
-                }
                 let meta = self.plan.uses_metadata(index).then(|| *meta);
                 if let Some(predicate) = predicate {
                     if predicate_matches(predicate, input.as_ref(), index, meta)? {
@@ -205,17 +193,7 @@ impl<'a> Worker<'a> {
                     }
                 }
             }
-            if self.plan.projection.is_none()
-                && self.embeds_json
-                && let Some(payload) = payload
-            {
-                if input.is_none() {
-                    input = Some(
-                        self.input_plan
-                            .prepare_with_workspace(payload, workspace.take().expect("workspace"))
-                            .map_err(|error| TransformError::InvalidJson(error.to_string()))?,
-                    );
-                }
+            if self.plan.projection.is_none() && self.embeds_json {
                 input
                     .as_ref()
                     .expect("prepared envelope payload")

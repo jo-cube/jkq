@@ -291,59 +291,58 @@ fn predicate_polarity_uses_only_the_specified_boolean() {
 }
 
 #[test]
-fn false_triggered_predicates_preserve_metadata_preparation_and_tombstone_rules() {
-    for (flag, action) in [
-        ("--keep-if", Action::Drop),
-        ("--tombstone-unless", Action::Tombstone),
+fn validation_is_explicit_and_follows_metadata_and_source_tombstone_stages() {
+    let raw = b" \xff ";
+    for arguments in [
+        vec!["--on-invalid-json", "drop"],
+        vec!["--meta-if", "true", "--on-invalid-json", "drop"],
     ] {
-        let eager = cli_plan(&[flag, "$meta.partition = 1"]);
+        assert_eq!(
+            run(&cli_plan(&arguments), Some(raw)).unwrap(),
+            Action::PassThrough(PassPayload::Exact(raw.to_vec()))
+        );
+    }
+    let validate = cli_plan(&["--validate-json", "--on-invalid-json", "drop"]);
+    assert_eq!(
+        execute(
+            &validate,
+            Some(raw.to_vec()),
+            ErrorPolicies {
+                invalid_json: InvalidJsonPolicy::Drop,
+                ..FAIL
+            }
+        )
+        .unwrap(),
+        Action::Drop
+    );
+    assert_eq!(run(&validate, None).unwrap(), Action::Tombstone);
+    let early = cli_plan(&["--validate-json", "--meta-if", "false"]);
+    assert_eq!(run(&early, Some(raw)).unwrap(), Action::Drop);
+    assert_eq!(run(&early, None).unwrap(), Action::Drop);
+    for flag in [
+        "--keep-if",
+        "--drop-if",
+        "--tombstone-if",
+        "--tombstone-unless",
+        "--project",
+    ] {
+        let transform = cli_plan(&[flag, "$error('payload error')"]);
         assert!(matches!(
-            run(&eager, Some(b"\xff")),
+            run(&transform, Some(raw)),
             Err(TransformError::InvalidJson(_))
         ));
-        let deferred = cli_plan(&["--defer-json", flag, "$meta.partition = 1"]);
-        assert_eq!(run(&deferred, Some(b"\xff")).unwrap(), action);
-        let nontrigger = cli_plan(&["--defer-json", flag, "$meta.partition = 0"]);
-        assert_eq!(
-            run(&nontrigger, Some(b"\xff")).unwrap(),
-            Action::PassThrough(PassPayload::Exact(vec![0xff]))
-        );
-        let tombstone = cli_plan(&[
-            "--defer-json",
-            flag,
-            "$meta.isTombstone",
-            "--project",
-            "$meta.valueLength",
-        ]);
-        assert_eq!(run(&tombstone, None).unwrap(), Action::Tombstone);
-        assert_eq!(run(&tombstone, Some(b"null")).unwrap(), action);
-        let dropped = cli_plan(&[
-            "--defer-json",
-            "--drop-tombstones",
-            flag,
-            "$error('unreachable')",
-        ]);
-        assert_eq!(run(&dropped, None).unwrap(), Action::Drop);
+        assert_eq!(run(&transform, None).unwrap(), Action::Tombstone);
     }
-    let dropped = cli_plan(&[
-        "--tombstone-unless",
-        "false",
-        "--drop-tombstones",
-        "--project",
-        "$error('unreachable')",
-    ]);
-    assert_eq!(run(&dropped, Some(b"{}")).unwrap(), Action::Tombstone);
-    let staged = cli_plan(&[
-        "--defer-json",
-        "--tombstone-unless",
-        "$meta.partition = 1",
-        "--drop-if",
-        "id = 2",
-    ]);
+    let envelope = cli_plan(&["--drop-if", "true", "-J", "--envelope-payload", "json"]);
     assert!(matches!(
-        run(&staged, Some(b"\xff")),
+        run(&envelope, Some(raw)),
         Err(TransformError::InvalidJson(_))
     ));
+    let source = br#" { "x": 1 } "#;
+    assert_eq!(
+        run(&validate, Some(source)).unwrap(),
+        Action::PassThrough(PassPayload::Exact(source.to_vec()))
+    );
 }
 
 #[test]

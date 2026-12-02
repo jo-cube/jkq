@@ -8,7 +8,9 @@ predictable per-partition ordering.
 Filtering and projection expressions use [JSONata](https://jsonata.org/).
 Source metadata is available as `$meta`. Use `--meta-if` for metadata filters
 that see every record, including Kafka tombstones, without parsing JSON.
-Payload filters and projections run only on non-tombstone records. See the
+Payload filters and projections run only on non-tombstone records. Add
+`--validate-json` to validate payloads without a payload expression;
+`--on-invalid-json` selects the failure action. See the
 [expression contract](docs/expression-language.md#source-metadata).
 
 ```sh

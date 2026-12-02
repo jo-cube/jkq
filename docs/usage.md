@@ -163,7 +163,8 @@ Each record follows this fixed pipeline, independent of flag order:
    checks to `--keep-if`.
 2. Source tombstones are dropped by `--drop-tombstones`, otherwise emitted
    unchanged. They skip stages 3–5.
-3. JSON is validated once when a payload stage or JSON-payload envelope needs it.
+3. JSON is validated once when a payload stage, `-J --envelope-payload json`,
+   or `--validate-json` needs it.
 4. `--keep-if`/`--drop-if` run in command-line order, then `--tombstone-if`,
    then `--tombstone-unless`. The first trigger wins.
 5. `--project` reshapes survivors; otherwise exact source bytes pass through
@@ -364,9 +365,12 @@ source payload contents, but native messages deliberately produced by JSONata
 expressions, such as `$error()` and `$assert()` messages, are preserved and may
 contain record data.
 
-Without `--defer-json`, when `--on-invalid-json` is omitted and no expression
-needs JSON, the identity path does not parse payloads. Supplying the option
-explicitly forces JSON validation, including for an otherwise identity transform.
+When no payload stage, JSON-payload envelope, or `--validate-json` needs JSON,
+payload bytes pass through without validation. `--on-invalid-json` only selects
+the action if validation fails; naming the policy does not enable validation.
+Use `--validate-json --on-invalid-json drop` to discard malformed payloads
+without evaluating a payload expression. Metadata gates and source tombstone
+handling always precede validation. `--on-eval-error` also covers metadata gates.
 
 ## Kafka Configuration
 
