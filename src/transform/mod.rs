@@ -44,6 +44,16 @@ pub struct TransformPlan {
 }
 
 impl TransformPlan {
+    pub fn metadata_only_payload_predicates(&self) -> impl Iterator<Item = &Predicate> {
+        self.drops
+            .iter()
+            .chain(&self.tombstones)
+            .filter(|predicate| {
+                predicate.expression.input_dependency() == jx::InputDependency::Independent
+                    && predicate.expression.binding_demand("meta") != jx::BindingDemand::Unused
+            })
+    }
+
     pub fn uses_metadata(&self, index: usize) -> bool {
         self.metadata_bindings[index]
     }
@@ -159,13 +169,22 @@ fn compile_expression(
     } else {
         options.clone()
     };
-    options.compile(source).map_err(|error| {
+    let expression = options.compile(source).map_err(|error| {
         let location = error
             .location(source)
             .map(|(line, column)| format!(" at {line}:{column}"))
             .unwrap_or_default();
         format!("{category} JSONata compile error{location}: {error}")
-    })
+    })?;
+    if let jx::BindingDemand::Fields(fields) = expression.binding_demand("meta") {
+        for field in fields {
+            let demand = jx::BindingDemand::Fields(std::slice::from_ref(field));
+            if MetadataFields::from_demand(demand) == MetadataFields::NONE {
+                return Err(format!("{category}: unknown $meta field {field:?}"));
+            }
+        }
+    }
+    Ok(expression)
 }
 
 fn uses_metadata(source: &str) -> bool {

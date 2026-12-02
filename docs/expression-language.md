@@ -49,6 +49,12 @@ evaluated record produces one action; a sequence never expands into multiple
 output records. Workers reuse one borrowed `jx::RawJson` across payload stages;
 see [expression execution](architecture.md#expression-execution).
 
+Every expression's statically known `$meta` fields are checked at startup.
+An unknown field such as `$meta.kye` fails with exit 2, naming the option and
+field. Dynamic access (jx `BindingDemand::All`) skips this check.
+A payload predicate that reads only metadata warns that it never sees
+source tombstones and suggests `--meta-if`; `-q` silences the warning.
+
 ## Source Metadata
 
 `$meta` is an evaluation-local lexical binding. Bare paths, `$`, and `$$` keep

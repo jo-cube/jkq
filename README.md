@@ -10,7 +10,8 @@ Source metadata is available as `$meta`. Use `--meta-if` for metadata filters
 that see every record, including Kafka tombstones, without parsing JSON.
 Payload filters and projections run only on non-tombstone records. Add
 `--validate-json` to validate payloads without a payload expression;
-`--on-invalid-json` selects the failure action. See the
+`--on-invalid-json` selects the failure action. Unknown static `$meta` fields
+are startup errors. See the
 [expression contract](docs/expression-language.md#source-metadata).
 
 ```sh

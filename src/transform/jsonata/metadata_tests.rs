@@ -323,7 +323,7 @@ fn metadata_serialization_rolls_back_and_keeps_evaluation_error_precedence() {
         run(&plan, Some(b"{}")).unwrap(),
         Action::Project(b"[2,false]".to_vec())
     );
-    for expression in ["$meta.missing", "[$meta.offset,function(){1}]"] {
+    for expression in ["$meta.key.missing", "[$meta.offset,function(){1}]"] {
         let plan = make_plan(&[], &[], Some(expression));
         let input_plan = plan.input_plan();
         let mut worker = Worker::new(&plan, &input_plan, false, 16 * 1024);

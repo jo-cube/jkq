@@ -62,7 +62,10 @@ JSONata:
   $meta: topic, partition, offset (decimal string), timestamp (ms|null),
   timestampType, key, keyEncoding, keyLength,
   headers ([{name,value,valueEncoding,valueLength}]), valueLength (-1 for
-  tombstones), isTombstone. $vars: the --vars object.
+  tombstones), isTombstone. Unknown static $meta fields are startup errors;
+  dynamic access is unchecked. $vars: the --vars object.
+  Metadata-only payload predicates warn: use --meta-if to see tombstones too.
+  -q silences these warnings.
 
 Offsets (-o):
   beginning | end | N | -N (N before the end)
@@ -1490,6 +1493,42 @@ mod tests {
             ])
             .unwrap_err();
             assert!(error.starts_with(&format!("{category} JSONata compile error")));
+        }
+    }
+
+    #[test]
+    fn metadata_fields_are_checked_in_every_expression_but_dynamic_demand_is_not_guessed() {
+        for flag in [
+            "--meta-if",
+            "--keep-if",
+            "--drop-if",
+            "--tombstone-if",
+            "--tombstone-unless",
+            "--project",
+        ] {
+            let error = resolve(&["jkq", "-b", "x", "-t", "t", flag, "$meta.kye"]).unwrap_err();
+            assert!(
+                error.contains(flag) && error.contains("unknown $meta field \"kye\""),
+                "{error}"
+            );
+            for expression in [
+                "$meta.key = 'u'",
+                "($meta := {'kye':true}; $meta.kye)",
+                "$lookup($meta, $vars.field)",
+            ] {
+                resolve(&[
+                    "jkq",
+                    "-b",
+                    "x",
+                    "-t",
+                    "t",
+                    flag,
+                    expression,
+                    "--vars",
+                    r#"{"field":"kye"}"#,
+                ])
+                .unwrap();
+            }
         }
     }
 

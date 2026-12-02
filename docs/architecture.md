@@ -214,7 +214,10 @@ binding only for expressions that might access it, keeping payload-only
 expressions free of lexical scope setup. After compilation, jx's general
 `Expression::binding_demand("meta")` eliminates false positives (strings or
 comments) and reports either the exact top-level `$meta` fields accessed or
-`All` when `$meta` escapes. Transform metadata requirements combine only the
+`All` when `$meta` escapes. Startup checks exact field names against the
+metadata field map; `All` skips this check. Independent payload predicates
+that demand metadata produce one warning each unless `-q` is set.
+Transform metadata requirements combine only the
 demanded Kafka fields (`key`, `headers`, `timestamp`) with formatter
 requirements before copying source metadata into owned records.
 

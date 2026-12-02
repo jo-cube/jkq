@@ -93,6 +93,66 @@ fn wait_until_polling(
 }
 
 #[test]
+fn startup_metadata_diagnostics_name_the_option_and_respect_quiet() {
+    let base = ["-b", "x", "-t", "t", "--check"];
+    for flag in [
+        "--meta-if",
+        "--keep-if",
+        "--drop-if",
+        "--tombstone-if",
+        "--tombstone-unless",
+        "--project",
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_jkq"))
+            .args(base)
+            .args([flag, "$meta.kye"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains(flag) && stderr.contains("kye"), "{stderr}");
+    }
+    for quiet in [false, true] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_jkq"));
+        command.args(base).args([
+            "--keep-if",
+            "$meta.key = 'u'",
+            "--tombstone-if",
+            "$meta.partition = 1",
+            "--drop-if",
+            "id = 1",
+        ]);
+        if quiet {
+            command.arg("-q");
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success());
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(
+            stderr.matches("use --meta-if").count(),
+            if quiet { 0 } else { 2 },
+            "{stderr}"
+        );
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_jkq"))
+        .args(base)
+        .args([
+            "--meta-if",
+            "$meta.partition = 0",
+            "--project",
+            "$meta.offset",
+            "--keep-if",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
 fn broken_pipe_is_quiet_success() {
     let fixture = Fixture::new("broken-pipe");
     fixture.produce(br#"{"value":1}"#);

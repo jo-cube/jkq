@@ -170,6 +170,12 @@ Each record follows this fixed pipeline, independent of flag order:
 5. `--project` reshapes survivors; otherwise exact source bytes pass through
    (JSON-payload envelopes compact them).
 
+Every expression's statically known `$meta` fields are checked at startup.
+An unknown field such as `$meta.kye` fails with exit 2, naming the option and
+field. Dynamic access (jx `BindingDemand::All`) skips this check.
+A payload predicate that reads only metadata warns that it never sees
+source tombstones and suggests `--meta-if`; `-q` silences the warning.
+
 All predicate options are repeatable and require strict Booleans. `--drop-if`
 and `--tombstone-if` trigger on true; `--meta-if`, `--keep-if`, and
 `--tombstone-unless` trigger on false. Missing, null, and non-Boolean results
