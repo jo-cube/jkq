@@ -76,15 +76,22 @@ pub fn build_plan(
     tombstones: &[PredicateSource],
     drop_tombstones: bool,
     projection: Option<&ExpressionSource>,
-    variables: Option<&str>,
+    variables: Option<&ExpressionSource>,
     force_json_validation: bool,
 ) -> Result<TransformPlan, String> {
     let variables = variables
         .map(|source| {
-            let value = OwnedValue::from_json(source.as_bytes())
-                .map_err(|error| format!("$vars input must be a valid JSON object: {error}"))?;
+            let value = OwnedValue::from_json(source.source.as_bytes()).map_err(|error| {
+                format!(
+                    "{}: $vars input must be a valid JSON object: {error}",
+                    source.origin
+                )
+            })?;
             if value.as_value().value_type() != ValueType::Object {
-                return Err("$vars input must be a JSON object".to_owned());
+                return Err(format!(
+                    "{}: $vars input must be a JSON object",
+                    source.origin
+                ));
             }
             Ok(value)
         })
@@ -250,6 +257,13 @@ mod tests {
         .unwrap();
     }
 
+    fn vars(source: &str) -> ExpressionSource {
+        ExpressionSource {
+            source: source.to_owned(),
+            origin: "--vars".to_owned(),
+        }
+    }
+
     #[test]
     fn variables_are_strict_json_objects() {
         build_plan(
@@ -258,14 +272,14 @@ mod tests {
             &[],
             false,
             Some(&projection("$vars.tenant")),
-            Some(r#"{"tenant":"acme","cutoff":1000}"#),
+            Some(&vars(r#"{"tenant":"acme","cutoff":1000}"#)),
             false,
         )
         .unwrap();
 
         for variables in [r#"{tenant:"acme"}"#, "[]", "null"] {
             assert!(
-                build_plan(&[], &[], &[], false, None, Some(variables), false).is_err(),
+                build_plan(&[], &[], &[], false, None, Some(&vars(variables)), false).is_err(),
                 "{variables}"
             );
         }

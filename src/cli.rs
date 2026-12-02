@@ -45,7 +45,7 @@ Pipeline: --meta-if → tombstones → JSON validation → keep/drop → tombsto
 Exit: 0 done, 1 runtime error, 2 usage/config/compile error, 130/143 signal";
 
 const AFTER_LONG_HELP: &str = "\
-Pipeline:
+Pipeline: --meta-if → tombstones → JSON validation → keep/drop → tombstone-if/-unless → project → output
   1. --meta-if sees every record, including source tombstones, without parsing
      JSON. Only $meta and $vars are bound; all gates must return true.
   2. Source tombstones are dropped with --drop-tombstones, otherwise emitted
@@ -730,9 +730,7 @@ impl RawCli {
             &tombstones,
             self.drop_tombstones,
             projection.as_ref(),
-            variables
-                .as_ref()
-                .map(|variables| variables.source.as_str()),
+            variables.as_ref(),
             force_json_validation,
         )?;
         let output = if self.json_envelope {
@@ -1846,18 +1844,28 @@ mod tests {
             "$vars",
             "--check",
         ]);
-        fs::write(&path, "[]").unwrap();
-        let invalid = resolve(&[
-            "jkq",
-            "-b",
-            "x",
-            "-t",
-            "t",
-            "-p",
-            "0",
-            "--vars",
-            &format!("@{path_text}"),
-        ]);
+        for (source, message) in [
+            ("{broken", "a valid JSON object"),
+            ("[]", "a JSON object"),
+            ("null", "a JSON object"),
+        ] {
+            fs::write(&path, source).unwrap();
+            let error = resolve(&[
+                "jkq",
+                "-b",
+                "x",
+                "-t",
+                "t",
+                "--vars",
+                &format!("@{path_text}"),
+                "--check",
+            ])
+            .unwrap_err();
+            assert!(
+                error.contains(&format!("--vars @{path_text}")) && error.contains(message),
+                "{error}"
+            );
+        }
         fs::remove_file(path).unwrap();
 
         let config = valid.unwrap();
@@ -1875,11 +1883,6 @@ mod tests {
             .write_compact(&mut bytes)
             .unwrap();
         assert_eq!(bytes, source.as_bytes());
-        assert!(
-            invalid
-                .unwrap_err()
-                .contains("$vars input must be a JSON object")
-        );
     }
 
     #[test]
@@ -1990,7 +1993,7 @@ mod tests {
         }
         for section in [
             "end captured at startup",
-            "Pipeline:\n",
+            "Pipeline: --meta-if → tombstones → JSON validation → keep/drop → tombstone-if/-unless → project → output\n",
             "Offsets (-o):",
             "Format placeholders",
             "Examples:",
@@ -2021,6 +2024,8 @@ mod tests {
             &[
                 base.as_slice(),
                 &[
+                    "--meta-if",
+                    &at(&keep_file),
                     "--keep-if",
                     &at(&keep_file),
                     "--drop-if",
@@ -2043,6 +2048,10 @@ mod tests {
             resolve(&[base.as_slice(), &["--drop-if", &at(&missing)]].concat()).unwrap_err();
         fs::remove_dir_all(&dir).unwrap();
 
+        assert_eq!(
+            config.transform.metadata_gates[0].origin,
+            format!("--meta-if {} #1", at(&keep_file))
+        );
         assert_eq!(config.transform.drops.len(), 3);
         assert!(!config.transform.drops[0].trigger);
         assert_eq!(

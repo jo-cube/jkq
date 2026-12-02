@@ -20,7 +20,12 @@ pub(super) fn plan(
         &if_predicates(tombstones, "tombstone predicate"),
         false,
         projection.map(project).as_ref(),
-        variables,
+        variables
+            .map(|source| ExpressionSource {
+                source: source.to_owned(),
+                origin: "--vars".to_owned(),
+            })
+            .as_ref(),
         validate,
     )
     .unwrap()

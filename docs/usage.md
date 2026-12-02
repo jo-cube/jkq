@@ -149,8 +149,8 @@ diagnostics name the file, for example `--keep-if @active.jsonata #1`.
 
 `--vars <object>` accepts one strict JSON object and binds it as `$vars` for
 every expression; `--vars @path` reads it from a file. File errors, invalid
-UTF-8, invalid JSON, and non-object roots are startup errors and are also
-rejected by `--check`.
+UTF-8, invalid JSON, and non-object roots are startup errors that name the
+option and file path; they are also rejected by `--check`.
 Expressions access values through paths such as `$vars.tenant`,
 `$vars.policy.cutoff`, and `$vars["non-identifier"]`. Referencing `$vars`
 without supplying it evaluates as JSONata `Undefined`.

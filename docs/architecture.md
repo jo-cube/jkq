@@ -154,8 +154,8 @@ compile options shares its storage across expressions; workers require no
 per-record binding setup.
 
 Before workers start, one `jx::InputPlan` borrows the compiled expressions
-in metadata-gate, drop, tombstone, then projection order. Workers share this immutable plan and
-keep one reusable `jx::execution::Workspace` per worker thread to avoid
+in metadata-gate, drop, tombstone, then projection order. Workers share this
+immutable plan and keep one reusable `jx::execution::Workspace` per worker thread to avoid
 per-record demand-span allocations.
 Each required payload is prepared once: jx validates the complete input and
 captures query-sized input demands during that traversal. Predicates and
@@ -196,8 +196,8 @@ and missing-value behavior.
 Metadata gates evaluate with absent input before source tombstone handling or
 JSON validation. Source tombstones are dropped by `--drop-tombstones` or
 emitted unchanged, skipping all payload stages. Generated tombstones follow
-the chosen predicate or error policy. After gates and source tombstone handling, payload stages, JSON-payload
-envelopes, or `--validate-json` require one payload validation. Error policies
+the chosen predicate or error policy. After gates and source tombstone handling,
+payload stages, JSON-payload envelopes, or `--validate-json` require one payload validation. Error policies
 choose an action on failure and never enable validation. Other plans bypass
 payload parsing.
 

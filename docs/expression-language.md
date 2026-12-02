@@ -57,8 +57,8 @@ source tombstones and suggests `--meta-if`; `-q` silences the warning.
 
 ## Source Metadata
 
-`$meta` is an evaluation-local lexical binding. Bare paths, `$`, and `$$` keep
-referring to the payload. Each predicate and projection receives a fresh
+`$meta` is an evaluation-local lexical binding. In payload stages, bare paths,
+`$`, and `$$` refer to the payload; metadata gates have absent input. Each predicate and projection receives a fresh
 binding; local assignments, parameters, closures, and `$eval` follow normal
 JSONata lexical rules. `$vars` remains an immutable compile-time binding.
 
@@ -76,7 +76,7 @@ JSONata lexical rules. `$vars` remains an immutable compile-time binding.
 Keys and header values are UTF-8 strings with encoding `"utf8"` or padded
 base64 strings with encoding `"base64"`. A null byte value has JSON null value
 and encoding, and length `-1`; an empty value is `""`, `"utf8"`, and `0`.
-Missing fields produce JSONata `Undefined`. Offset string equality is exact;
+Missing nested fields produce JSONata `Undefined`. Offset string equality is exact;
 string ordering is lexicographic. Explicit `$number($meta.offset)` uses
 JSONata binary64 arithmetic and may lose precision above 2^53.
 
@@ -90,6 +90,9 @@ Metadata gates never validate payload JSON. Their errors follow
 Surviving source tombstones keep absent payloads and skip all payload stages.
 For metadata-only output over arbitrary bytes, use `-f '%p:%o:%L\n'`.
 JSON null, empty bytes, and Kafka tombstones remain distinct.
+
+`--vars @path` must contain a strict JSON object. Invalid JSON and non-object
+errors name `--vars` and the path before consumption, including with `--check`.
 
 ## Action Predicates
 
