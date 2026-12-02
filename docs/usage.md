@@ -155,47 +155,34 @@ Expressions access values through paths such as `$vars.tenant`,
 `$vars.policy.cutoff`, and `$vars["non-identifier"]`. Referencing `$vars`
 without supplying it evaluates as JSONata `Undefined`.
 
-For each non-tombstone input, `jkq`:
+Each record follows this fixed pipeline, independent of flag order:
 
-1. evaluates `--keep-if` and `--drop-if` predicates together in command-line
-   order, dropping the record on the first trigger;
-2. evaluates `--tombstone-if` and `--tombstone-unless` predicates together in
-   command-line order, tombstoning the record on the first trigger, or dropping
-   it when `--drop-tombstones` is set;
-3. applies the optional `--project` expression to surviving records;
-4. otherwise passes the source payload through, preserving its exact bytes
-   unless `--envelope-payload json` is selected.
+1. `--meta-if` gates run in order without parsing JSON, including on source
+   tombstones. Only `$meta` and `$vars` are bound; all gates must return true.
+   A gate that may read the payload is a startup error (exit 2); move payload
+   checks to `--keep-if`.
+2. Source tombstones are dropped by `--drop-tombstones`, otherwise emitted
+   unchanged. They skip stages 3–5.
+3. JSON is validated once when a payload stage or JSON-payload envelope needs it.
+4. `--keep-if`/`--drop-if` run in command-line order, then `--tombstone-if`,
+   then `--tombstone-unless`. The first trigger wins.
+5. `--project` reshapes survivors; otherwise exact source bytes pass through
+   (JSON-payload envelopes compact them).
 
-All predicate options are repeatable. `--drop-if` and `--tombstone-if` trigger
-only on Boolean `true`; `--keep-if` and `--tombstone-unless` trigger only on
-Boolean `false`. Missing, null, and non-Boolean results are
-evaluation errors. Each stage stops at its first trigger, and the drop stage
-always runs before the tombstone stage. JSONata truthiness is not applied at
-this external boundary. In JSONata, comparing a missing field with `!=` (such as
-`tenant != "acme"`) evaluates to `false`, which silently keeps records missing
-that field; prefer positive filters like `--keep-if 'tenant = "acme"'` or
-`--drop-if '$not(tenant = "acme")'`.
+All predicate options are repeatable and require strict Booleans. `--drop-if`
+and `--tombstone-if` trigger on true; `--meta-if`, `--keep-if`, and
+`--tombstone-unless` trigger on false. Missing, null, and non-Boolean results
+are evaluation errors. `--drop-tombstones` affects source tombstones only;
+use `--drop-if` or a `drop` error policy to drop generated tombstones.
+JSONata truthiness is not applied at this boundary. Since a comparison such
+as `missing != "x"` returns false, prefer positive checks such as
+`--keep-if 'tenant = "acme"'`.
 
-**Source tombstones and metadata predicates:**
-
-- `--drop-tombstones` drops both source Kafka tombstones and predicate-generated
-  tombstones immediately.
-- Otherwise, predicates proven independent of the payload (such as
-  `--keep-if '$meta.key = "user-42"'`) evaluate on source tombstones by default,
-  so filtering a compacted topic by key or metadata drops tombstones for other
-  keys without requiring `--defer-json`.
-- Payload-dependent predicates and `--project` skip source tombstones by
-  default, so surviving tombstones remain tombstones instead of failing or being
-  rewritten into JSON.
-- **Combined metadata+payload expressions:** a single predicate that inspects
-  both metadata and payload (such as
-  `--keep-if '$meta.key = "user-42" and status = "active"'`) depends on the
-  payload and therefore skips source tombstones. Split metadata and payload
-  checks into separate flags when you want tombstones filtered by metadata too:
+Filter all records for a key, then filter only payloads for active status:
 
 ```sh
 jkq -b localhost:9092 -t users \
-  --keep-if '$meta.key = "user-42"' \
+  --meta-if '$meta.key = "user-42"' \
   --keep-if 'status = "active"' \
   --project '{"id": id, "status": status}' -J
 ```
@@ -209,18 +196,13 @@ reference.
 
 `$meta` exposes source topic, partition, exact decimal-string offset, timestamp
 and type, binary-safe key and headers, original `valueLength`, and
-`isTombstone`, without replacing the payload root. Use `--defer-json` to skip
-validating payload JSON before metadata-only drops (for example over mixed or
-non-JSON topics), or to evaluate payload-dependent predicates and `--project`
-over source tombstones with absent input. `--drop-tombstones` still takes
-precedence. This mode changes validation and error ordering; see
-[source metadata and deferred JSON](expression-language.md#source-metadata-and-deferred-json)
-for field encodings, absent-input semantics, and error-policy details.
+`isTombstone`, without replacing the payload root. See
+[source metadata](expression-language.md#source-metadata) for field encodings.
+To inspect arbitrary payload bytes with metadata, use a metadata gate and `-f`:
 
 ```sh
-jkq -b localhost:9092 -t events --defer-json \
-  --drop-if '$meta.partition = 2' \
-  --project '{"offset": $meta.offset, "bytes": $meta.valueLength}'
+jkq -b localhost:9092 -t events --meta-if '$meta.partition != 2' \
+  -f '%p:%o:%L\n'
 ```
 
 ## Output

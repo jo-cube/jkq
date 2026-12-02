@@ -111,19 +111,18 @@ fn broken_pipe_is_quiet_success() {
 }
 
 #[test]
-fn deferred_metadata_processes_invalid_payloads_before_payload_errors() {
+fn metadata_gate_processes_invalid_payloads_before_payload_errors() {
     let fixture = Fixture::new("deferred-process");
     fixture.produce(b"not JSON");
     fixture.produce(br#"{"id":1}"#);
     let child = fixture
         .command()
         .args([
-            "--defer-json",
             "--on-invalid-json",
             "fail",
             "--tombstone-unless",
             "id = 1",
-            "--keep-if",
+            "--meta-if",
             "$meta.offset != '0'",
             "--drop-if",
             "id = 2",

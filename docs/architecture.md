@@ -154,7 +154,7 @@ compile options shares its storage across expressions; workers require no
 per-record binding setup.
 
 Before workers start, one `jx::InputPlan` borrows the compiled expressions
-in drop, tombstone, then projection order. Workers share this immutable plan and
+in metadata-gate, drop, tombstone, then projection order. Workers share this immutable plan and
 keep one reusable `jx::execution::Workspace` per worker thread to avoid
 per-record demand-span allocations.
 Each required payload is prepared once: jx validates the complete input and
@@ -166,8 +166,8 @@ mutable parsing copy, worker AST compilation, input tree, or jkq acquisition
 cache or fallback evaluator. jx owns acquisition and expression semantics.
 
 Each compiled predicate retains its trigger Boolean and diagnostic origin.
-Clap value positions merge mixed `if`/`unless` occurrences in command-line
-order within each stage; the drop stage precedes the tombstone stage. One
+Clap value positions merge keep/drop occurrences in command-line order.
+Metadata gates precede payload stages; tombstone-if precedes tombstone-unless. One
 evaluation path requires exactly one Boolean and compares it with the trigger,
 without rewriting the expression. Drop and tombstone actions short-circuit
 later expressions. Projection consumes
@@ -193,13 +193,11 @@ bytes unchanged; drops and failures retain unused source storage until release.
 See [expression-language.md](expression-language.md) for native jx serialization
 and missing-value behavior.
 
-By default, `--drop-tombstones` drops source tombstones before any expression.
-Otherwise, input-independent predicates evaluate on source tombstones with
-absent input, while payload-dependent predicates and all projections are skipped
-so surviving tombstones remain tombstones. Records selected by `--tombstone-if`
-or `--tombstone-unless` follow `--drop-tombstones` before projection. An
-identity transform also bypasses parsing unless `--on-invalid-json` was supplied
-explicitly or a JSON-payload envelope was requested.
+Metadata gates evaluate with absent input before source tombstone handling or
+JSON validation. Source tombstones are dropped by `--drop-tombstones` or
+emitted unchanged, skipping all payload stages. Generated tombstones follow
+the chosen predicate or error policy. Identity transforms bypass parsing unless
+`--on-invalid-json` is supplied or a JSON-payload envelope is requested.
 
 ### Metadata and Deferred Preparation
 
@@ -226,16 +224,14 @@ source-byte admission, and discarded when its capacity exceeds the existing
 16 KiB/source-budget recycling threshold. Unused metadata after short-circuiting
 is never encoded.
 
-Default eager validation for non-tombstone records is unchanged, while
-input-independent predicates evaluate on source tombstones automatically. With
-`--defer-json`, jx's conservative `InputDependency::Independent` proof also
-permits absent-input evaluation before payload validation and allows source
-tombstones to run payload-dependent predicates and `--project`. Surviving
-JSON-value passthrough prepares at serialization. A prepared projection without
-runtime bindings retains `PreparedInput::write_json`; bound or absent-input
-evaluations use `Evaluation::write_json`, which shares jx's complete-result
-serializer, rollback, and evaluation-error precedence. There is one worker
-action flow and no poller-side filtering or payload-copy omission.
+Metadata gates require jx's conservative `InputDependency::Independent` proof
+at startup. This check never changes a payload predicate's scope: payload
+stages always skip source tombstones. Gates use fresh absent-input evaluation
+bindings and the same strict Boolean/error-policy path as payload predicates.
+`--defer-json` delays non-tombstone payload validation until a reached
+expression may require input. Prepared projections retain
+`PreparedInput::write_json` and its complete-result serialization. There is one
+worker action flow and no poller-side filtering or payload-copy omission.
 
 ## Ordering and Output
 
@@ -365,11 +361,9 @@ not finished or a poller, worker, or stdout cannot progress.
 - Every successfully transformed non-tombstone input resolves to exactly one
   action.
 - One input never expands into multiple output records.
-- By default, `--drop-tombstones` drops source tombstones first; otherwise
-  input-independent predicates evaluate on source tombstones with absent input,
-  while payload-dependent predicates and all projections skip source tombstones
-  so survivors remain tombstones. `--defer-json` permits full absent-input
-  evaluation including projection of source tombstones.
+- Metadata gates see every source record without parsing JSON; source
+  tombstones are then dropped by `--drop-tombstones` or emitted unchanged,
+  skipping validation, payload predicates, and projection.
 - Pass-through preserves exact source payload bytes unless the user explicitly
   requests a JSON-payload envelope or payload format.
 - Payload formatting applies only to emitted non-tombstone actions and does not

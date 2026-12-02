@@ -15,6 +15,7 @@ pub(super) fn plan(
     validate: bool,
 ) -> TransformPlan {
     build_plan(
+        &[],
         &if_predicates(drops, "drop predicate"),
         &if_predicates(tombstones, "tombstone predicate"),
         false,
@@ -136,48 +137,135 @@ fn repeated_predicates_short_circuit_in_command_line_order() {
 }
 
 #[test]
-fn mixed_if_unless_predicates_preserve_order_and_short_circuit() {
-    for (if_flag, unless_flag, action) in [
-        ("--drop-if", "--keep-if", Action::Drop),
-        ("--tombstone-if", "--tombstone-unless", Action::Tombstone),
+fn selection_stages_have_fixed_order_and_short_circuit() {
+    // Every stage wins over later stages, regardless of argv order.
+    for arguments in [
+        vec![
+            "--project",
+            "$error('projection')",
+            "--drop-if",
+            "$error('payload')",
+            "--meta-if",
+            "false",
+        ],
+        vec![
+            "--meta-if",
+            "false",
+            "--drop-if",
+            "$error('payload')",
+            "--project",
+            "$error('projection')",
+        ],
     ] {
-        for (first, value, later) in [
-            (if_flag, "true", unless_flag),
-            (unless_flag, "false", if_flag),
-        ] {
-            let transform = cli_plan(&[
-                first,
-                value,
-                later,
-                "$error('unreachable')",
-                "--project",
-                "$error('unreachable')",
-            ]);
-            assert_eq!(run(&transform, Some(b"{}")).unwrap(), action);
-            let reversed = cli_plan(&[later, "$error('first')", first, value]);
-            assert!(
-                matches!(run(&reversed, Some(b"{}")), Err(TransformError::Evaluation {message,..}) if message.contains("first"))
-            );
+        let transform = cli_plan(&arguments);
+        for input in [None, Some(b"bad".as_slice()), Some(b"{}".as_slice())] {
+            assert_eq!(run(&transform, input).unwrap(), Action::Drop);
         }
-        let repeated = cli_plan(&[
-            unless_flag,
-            "true",
-            if_flag,
-            "false",
-            unless_flag,
-            "false",
-            unless_flag,
-            "$error('unreachable')",
-        ]);
-        assert_eq!(run(&repeated, Some(b"{}")).unwrap(), action);
     }
-    let stages = cli_plan(&[
-        "--tombstone-unless",
-        "$error('tombstone stage')",
+    for arguments in [
+        vec![
+            "--tombstone-unless",
+            "$error('unless')",
+            "--tombstone-if",
+            "true",
+        ],
+        vec![
+            "--tombstone-if",
+            "true",
+            "--tombstone-unless",
+            "$error('unless')",
+        ],
+    ] {
+        assert_eq!(
+            run(&cli_plan(&arguments), Some(b"{}")).unwrap(),
+            Action::Tombstone
+        );
+    }
+    for arguments in [
+        vec![
+            "--tombstone-if",
+            "$error('tombstone')",
+            "--keep-if",
+            "false",
+        ],
+        vec![
+            "--keep-if",
+            "false",
+            "--tombstone-if",
+            "$error('tombstone')",
+        ],
+    ] {
+        assert_eq!(
+            run(&cli_plan(&arguments), Some(b"{}")).unwrap(),
+            Action::Drop
+        );
+    }
+    let ordered = cli_plan(&["--keep-if", "false", "--drop-if", "$error('later')"]);
+    assert_eq!(run(&ordered, Some(b"{}")).unwrap(), Action::Drop);
+    let reversed = cli_plan(&["--drop-if", "$error('first')", "--keep-if", "false"]);
+    assert!(
+        matches!(run(&reversed, Some(b"{}")), Err(TransformError::Evaluation {message,..}) if message.contains("first"))
+    );
+    let validate = cli_plan(&["--meta-if", "true", "--drop-if", "true"]);
+    assert!(matches!(
+        run(&validate, Some(b"bad")),
+        Err(TransformError::InvalidJson(_))
+    ));
+    let project = cli_plan(&[
+        "--meta-if",
+        "true",
         "--keep-if",
+        "true",
+        "--tombstone-if",
         "false",
+        "--tombstone-unless",
+        "true",
+        "--project",
+        "id",
     ]);
-    assert_eq!(run(&stages, Some(b"{}")).unwrap(), Action::Drop);
+    assert_eq!(
+        run(&project, Some(br#"{"id":7}"#)).unwrap(),
+        Action::Project(b"7".to_vec())
+    );
+    assert_eq!(run(&project, None).unwrap(), Action::Tombstone);
+}
+
+#[test]
+fn metadata_gates_are_strict_and_use_evaluation_policy_before_tombstone_drop() {
+    for expression in ["null", "0", "[true]", "$error('gate')"] {
+        let transform = cli_plan(&["--meta-if", expression, "--drop-tombstones"]);
+        for input in [None, Some(b"bad".as_slice())] {
+            assert!(
+                matches!(run(&transform, input), Err(TransformError::Evaluation {category,..}) if category == "--meta-if #1")
+            );
+            for (policy, expected) in [
+                (EvaluationPolicy::Drop, Action::Drop),
+                (EvaluationPolicy::Tombstone, Action::Tombstone),
+            ] {
+                assert_eq!(
+                    execute(
+                        &transform,
+                        input.map(<[u8]>::to_vec),
+                        ErrorPolicies {
+                            evaluation: policy,
+                            ..FAIL
+                        }
+                    )
+                    .unwrap(),
+                    expected
+                );
+            }
+        }
+    }
+    let gates = cli_plan(&[
+        "--meta-if",
+        "true",
+        "--meta-if",
+        "false",
+        "--meta-if",
+        "$error('later')",
+    ]);
+    assert_eq!(run(&gates, None).unwrap(), Action::Drop);
 }
 
 #[test]
@@ -227,10 +315,7 @@ fn false_triggered_predicates_preserve_metadata_preparation_and_tombstone_rules(
             "--project",
             "$meta.valueLength",
         ]);
-        assert_eq!(
-            run(&tombstone, None).unwrap(),
-            Action::Project(b"-1".to_vec())
-        );
+        assert_eq!(run(&tombstone, None).unwrap(), Action::Tombstone);
         assert_eq!(run(&tombstone, Some(b"null")).unwrap(), action);
         let dropped = cli_plan(&[
             "--defer-json",
@@ -247,7 +332,7 @@ fn false_triggered_predicates_preserve_metadata_preparation_and_tombstone_rules(
         "--project",
         "$error('unreachable')",
     ]);
-    assert_eq!(run(&dropped, Some(b"{}")).unwrap(), Action::Drop);
+    assert_eq!(run(&dropped, Some(b"{}")).unwrap(), Action::Tombstone);
     let staged = cli_plan(&[
         "--defer-json",
         "--tombstone-unless",
@@ -330,7 +415,7 @@ fn source_tombstones_bypass_payload_predicates_and_projection() {
     ] {
         let transform = cli_plan(&[
             flag,
-            "id = 1 ? $error('must not run') : false",
+            "$error('must not run')",
             "--project",
             "$error('must not run')",
         ]);
@@ -341,6 +426,7 @@ fn source_tombstones_bypass_payload_predicates_and_projection() {
 #[test]
 fn drop_tombstones_applies_before_projection() {
     let transform = build_plan(
+        &[],
         &[],
         &if_predicates(&["deleted"], "tombstone predicate"),
         true,
@@ -353,7 +439,7 @@ fn drop_tombstones_applies_before_projection() {
     assert_eq!(run(&transform, None).unwrap(), Action::Drop);
     assert_eq!(
         run(&transform, Some(br#"{"deleted":true,"id":1}"#)).unwrap(),
-        Action::Drop
+        Action::Tombstone
     );
     assert_eq!(
         run(&transform, Some(br#"{"deleted":false,"id":1}"#)).unwrap(),
@@ -361,6 +447,7 @@ fn drop_tombstones_applies_before_projection() {
     );
 
     let transform = build_plan(
+        &[],
         &[],
         &if_predicates(&["deleted"], "tombstone predicate"),
         true,
@@ -371,7 +458,7 @@ fn drop_tombstones_applies_before_projection() {
     .unwrap();
     assert_eq!(
         run(&transform, Some(br#"{"deleted":true}"#)).unwrap(),
-        Action::Drop
+        Action::Tombstone
     );
 }
 

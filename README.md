@@ -6,11 +6,10 @@ Kafka metadata and tombstones, and streams record data to stdout with
 predictable per-partition ordering.
 
 Filtering and projection expressions use [JSONata](https://jsonata.org/).
-Source metadata is available as `$meta`. Metadata-only predicates (such as
-`--keep-if '$meta.key = "user-42"'`) automatically apply to both normal records
-and Kafka tombstones; opt-in `--defer-json` additionally skips JSON validation
-before metadata drops and lets tombstones evaluate payload expressions or
-`--project`. See the [expression contract](docs/expression-language.md#source-metadata-and-deferred-json).
+Source metadata is available as `$meta`. Use `--meta-if` for metadata filters
+that see every record, including Kafka tombstones, without parsing JSON.
+Payload filters and projections run only on non-tombstone records. See the
+[expression contract](docs/expression-language.md#source-metadata).
 
 ```sh
 jkq -b localhost:9092 -t events -p 0 \
@@ -27,13 +26,9 @@ A successfully processed input record produces one of four actions:
   is requested;
 - **project**: write a compact JSON result.
 
-By default, source Kafka tombstones evaluate metadata-only predicates (such as
-`--keep-if '$meta.key = "user-42"'`), bypass payload-dependent predicates and
-projections, and remain tombstones if they survive. Note that a single combined
-metadata+payload expression depends on the payload and therefore skips
-tombstones — split metadata and payload checks into separate flags to filter
-tombstones by metadata too. `--drop-tombstones` drops both source tombstones and
-records selected by `--tombstone-if` or `--tombstone-unless` before projection.
+After metadata gates, source Kafka tombstones are emitted unchanged or dropped
+with `--drop-tombstones`. They skip validation, payload predicates, and
+projection. Generated tombstones follow the selected action or error policy.
 Records stay in source order within each partition by default; there is no
 global order across partitions.
 
@@ -128,7 +123,7 @@ Inspect all records (including tombstones) for one key on a compacted topic:
 
 ```sh
 jkq -b localhost:9092 -t users \
-  --keep-if '$meta.key = "user-42"' -J
+  --meta-if '$meta.key = "user-42"' -J
 ```
 
 Pass a strict JSON object to every expression as `$vars`:

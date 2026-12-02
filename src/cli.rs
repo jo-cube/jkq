@@ -41,21 +41,20 @@ end captured at startup, then jkq exits. Order is kept within each partition.
 Expression and --vars values starting with @ are read from that file.";
 
 const AFTER_HELP: &str = "\
-Pipeline: keep/drop → tombstone-if/-unless → project → output
+Pipeline: --meta-if → tombstones → JSON validation → keep/drop → tombstone-if/-unless → project → output
 Exit: 0 done, 1 runtime error, 2 usage/config/compile error, 130/143 signal";
 
 const AFTER_LONG_HELP: &str = "\
 Pipeline:
-  1. --keep-if and --drop-if, in command-line order; the first trigger drops.
-  2. --tombstone-if and --tombstone-unless, in command-line order; the first
-     trigger tombstones (or drops with --drop-tombstones).
-  3. --project reshapes surviving records; otherwise exact source bytes pass.
-  Kafka tombstones skip payload predicates and --project; predicates that
-  read only $meta also evaluate on them. Split a mixed predicate to filter
-  tombstones by metadata too:
-    --keep-if '$meta.key = \"user-42\"' --keep-if 'status = \"active\"'
-  --defer-json skips JSON validation before metadata drops and lets
-  tombstones evaluate payload expressions with absent input.
+  1. --meta-if sees every record, including source tombstones, without parsing
+     JSON. Only $meta and $vars are bound; all gates must return true.
+  2. Source tombstones are dropped with --drop-tombstones, otherwise emitted
+     unchanged; they skip JSON validation, payload predicates and --project.
+  3. JSON is validated when a payload stage or JSON-payload envelope needs it.
+  4. --keep-if/--drop-if run in command-line order, then --tombstone-if, then
+     --tombstone-unless; the first trigger wins.
+  5. --project reshapes surviving records; otherwise exact source bytes pass.
+  --defer-json delays validation until a reached expression needs input.
 
 JSONata:
   Predicates must return true or false; missing != \"x\" is false, so prefer
@@ -81,7 +80,7 @@ Examples:
   # Bounded export of a topic as NDJSON
   jkq -b localhost:9092 -t events > events.ndjson
   # All records, tombstones included, for one key on a compacted topic
-  jkq -b localhost:9092 -t users --keep-if '$meta.key = \"user-42\"' -J
+  jkq -b localhost:9092 -t users --meta-if '$meta.key = \"user-42\"' -J
   # Policy tombstoning with $vars, binary framed
   jkq -b localhost:9092 -t events --vars @policy.json \\
     --tombstone-if '$lookup($vars.blacklist, tenant) = true' -f '%K\\t%k%R%s'
@@ -149,7 +148,10 @@ pub struct RawCli {
     /// Stop each partition after reading N records
     #[arg(long, value_name = "N", conflicts_with = "count", help_heading = SOURCE)]
     count_per_partition: Option<u64>,
-    /// Drop tombstones, read from Kafka or generated
+    /// Keep records where metadata EXPR is true; repeatable, never parses JSON
+    #[arg(long, value_name = "EXPR", help_heading = SELECTION)]
+    meta_if: Vec<String>,
+    /// Drop source Kafka tombstones after --meta-if
     #[arg(long, help_heading = SELECTION)]
     drop_tombstones: bool,
     #[command(flatten)]
@@ -406,7 +408,10 @@ impl FromArgMatches for PredicateArgs {
     fn from_arg_matches(matches: &ArgMatches) -> Result<Self, clap::Error> {
         Ok(Self {
             drops: ordered_predicates(matches, DROP_PREDICATES),
-            tombstones: ordered_predicates(matches, TOMBSTONE_PREDICATES),
+            tombstones: TOMBSTONE_PREDICATES
+                .iter()
+                .flat_map(|option| ordered_predicates(matches, std::slice::from_ref(option)))
+                .collect(),
         })
     }
 
@@ -689,6 +694,20 @@ impl RawCli {
             .vars
             .map(|value| read_value("vars", value))
             .transpose()?;
+        let metadata_gates = self
+            .meta_if
+            .into_iter()
+            .enumerate()
+            .map(|(index, value)| {
+                RawPredicate {
+                    value,
+                    flag: "meta-if",
+                    trigger: false,
+                    ordinal: index + 1,
+                }
+                .resolve()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let drops = self
             .predicates
             .drops
@@ -706,6 +725,7 @@ impl RawCli {
             .map(|value| read_value("project", value))
             .transpose()?;
         let mut transform = build_plan(
+            &metadata_gates,
             &drops,
             &tombstones,
             self.drop_tombstones,
@@ -1477,6 +1497,38 @@ mod tests {
     }
 
     #[test]
+    fn metadata_gates_reject_payload_reads_before_connecting() {
+        for expression in [
+            "status = 'active'",
+            "$meta.key = 'u' and status = 'x'",
+            "$",
+            "$$",
+            "$eval('true')",
+        ] {
+            let error =
+                resolve(&["jkq", "-b", "x", "-t", "t", "--meta-if", expression]).unwrap_err();
+            assert!(
+                error.contains("--meta-if #1") && error.contains("move payload parts to --keep-if"),
+                "{error}"
+            );
+        }
+        let config = resolve(&[
+            "jkq",
+            "-b",
+            "x",
+            "-t",
+            "t",
+            "--meta-if",
+            "$meta.partition = 0 and $vars.enabled",
+            "--vars",
+            r#"{"enabled":true}"#,
+        ])
+        .unwrap();
+        assert!(config.needs_worker());
+        assert!(!config.transform.needs_json);
+    }
+
+    #[test]
     fn deferred_mode_separates_workers_json_and_metadata_requirements() {
         let identity = resolve(&[
             "jkq",
@@ -1893,7 +1945,7 @@ mod tests {
             "[default: auto]",
             "-h, --help",
             "-V, --version",
-            "Pipeline: keep/drop → tombstone-if/-unless → project → output",
+            "Pipeline: --meta-if → tombstones → JSON validation → keep/drop → tombstone-if/-unless → project → output",
             "Exit: 0 done, 1 runtime error, 2 usage/config/compile error, 130/143 signal",
         ] {
             assert!(short.contains(line), "{line}:\n{short}");

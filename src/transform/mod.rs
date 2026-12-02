@@ -32,6 +32,8 @@ pub struct Predicate {
 
 #[derive(Clone, Debug)]
 pub struct TransformPlan {
+    pub metadata_gates: Vec<Predicate>,
+    pub needs_json: bool,
     pub drops: Vec<Predicate>,
     pub tombstones: Vec<Predicate>,
     pub drop_tombstones: bool,
@@ -49,8 +51,9 @@ impl TransformPlan {
 
     pub fn input_plan(&self) -> InputPlan<'_> {
         InputPlan::new(
-            self.drops
+            self.metadata_gates
                 .iter()
+                .chain(&self.drops)
                 .chain(&self.tombstones)
                 .map(|predicate| &predicate.expression)
                 .chain(&self.projection),
@@ -59,6 +62,7 @@ impl TransformPlan {
 }
 
 pub fn build_plan(
+    metadata_gates: &[PredicateSource],
     drops: &[PredicateSource],
     tombstones: &[PredicateSource],
     drop_tombstones: bool,
@@ -92,6 +96,15 @@ pub fn build_plan(
             })
             .collect::<Result<Vec<_>, String>>()
     };
+    let metadata_gates = predicates(metadata_gates)?;
+    for gate in &metadata_gates {
+        if gate.expression.input_dependency() != jx::InputDependency::Independent {
+            return Err(format!(
+                "{} must be independent of the payload; move payload parts to --keep-if",
+                gate.origin
+            ));
+        }
+    }
     let drops = predicates(drops)?;
     let tombstones = predicates(tombstones)?;
     let projection_origin = projection.map_or_else(String::new, |source| source.origin.clone());
@@ -99,10 +112,12 @@ pub fn build_plan(
         .map(|source| compile_expression(&options, &source.source, &source.origin))
         .transpose()?;
     let mut metadata_fields = MetadataFields::NONE;
-    let mut metadata_bindings =
-        Vec::with_capacity(drops.len() + tombstones.len() + usize::from(projection.is_some()));
-    for expression in drops
+    let mut metadata_bindings = Vec::with_capacity(
+        metadata_gates.len() + drops.len() + tombstones.len() + usize::from(projection.is_some()),
+    );
+    for expression in metadata_gates
         .iter()
+        .chain(&drops)
         .chain(&tombstones)
         .map(|predicate| &predicate.expression)
         .chain(&projection)
@@ -112,14 +127,17 @@ pub fn build_plan(
         metadata_bindings.push(used);
         metadata_fields.merge(MetadataFields::from_demand(demand));
     }
+    let needs_json = force_json_validation
+        || !drops.is_empty()
+        || !tombstones.is_empty()
+        || projection.is_some();
     Ok(TransformPlan {
+        needs_json,
         capabilities: PlanCapabilities {
-            needs_worker: force_json_validation
-                || !drops.is_empty()
-                || !tombstones.is_empty()
-                || projection.is_some(),
+            needs_worker: needs_json || !metadata_gates.is_empty(),
             metadata: metadata_fields,
         },
+        metadata_gates,
         drops,
         tombstones,
         drop_tombstones,
@@ -170,6 +188,7 @@ mod tests {
     #[test]
     fn startup_plan_accepts_jsonata_and_reports_parse_errors() {
         build_plan(
+            &[],
             &[PredicateSource {
                 source: r#"environment != "production""#.to_owned(),
                 trigger: true,
@@ -184,6 +203,7 @@ mod tests {
         .unwrap();
 
         let error = build_plan(
+            &[],
             &[PredicateSource {
                 source: r#"environment === "production""#.to_owned(),
                 trigger: true,
@@ -204,6 +224,7 @@ mod tests {
         build_plan(
             &[],
             &[],
+            &[],
             false,
             Some(&projection(r#"{"value": /x/}"#)),
             None,
@@ -217,6 +238,7 @@ mod tests {
         build_plan(
             &[],
             &[],
+            &[],
             false,
             Some(&projection("$vars.tenant")),
             Some(r#"{"tenant":"acme","cutoff":1000}"#),
@@ -226,7 +248,7 @@ mod tests {
 
         for variables in [r#"{tenant:"acme"}"#, "[]", "null"] {
             assert!(
-                build_plan(&[], &[], false, None, Some(variables), false).is_err(),
+                build_plan(&[], &[], &[], false, None, Some(variables), false).is_err(),
                 "{variables}"
             );
         }
@@ -235,13 +257,13 @@ mod tests {
     #[test]
     fn explicit_validation_turns_identity_into_a_json_plan() {
         assert!(
-            !build_plan(&[], &[], false, None, None, false)
+            !build_plan(&[], &[], &[], false, None, None, false)
                 .unwrap()
                 .capabilities
                 .needs_worker
         );
         assert!(
-            build_plan(&[], &[], false, None, None, true)
+            build_plan(&[], &[], &[], false, None, None, true)
                 .unwrap()
                 .capabilities
                 .needs_worker

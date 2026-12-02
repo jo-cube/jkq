@@ -7,7 +7,7 @@ use jx::{
 
 use crate::output::{MetadataFields, SourceMetadata, write_metadata_fields};
 
-use super::TransformPlan;
+use super::{Predicate, TransformPlan};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InvalidJsonPolicy {
@@ -112,16 +112,28 @@ impl<'a> Worker<'a> {
         metadata: &SourceMetadata<'_>,
         policies: ErrorPolicies,
     ) -> Result<Execution, TransformError> {
-        if source.is_none() && self.plan.drop_tombstones {
-            return evaluation_result(Ok(Action::Drop), policies.evaluation);
-        }
         self.output.clear();
         let metadata_fields = self.plan.capabilities.metadata;
-        let is_tombstone = source.is_none();
         let result = (|| {
+            // The closure runs once, only if a reached expression refers to $meta.
+            let meta =
+                LazyCell::new(|| prepare_metadata(&mut self.metadata, metadata, metadata_fields));
+            for (index, gate) in self.plan.metadata_gates.iter().enumerate() {
+                let meta = self.plan.uses_metadata(index).then(|| *meta);
+                if predicate_matches(gate, None, index, meta)? {
+                    return Ok(Some(Action::Drop));
+                }
+            }
+            if source.is_none() {
+                return Ok(Some(if self.plan.drop_tombstones {
+                    Action::Drop
+                } else {
+                    Action::Tombstone
+                }));
+            }
             let payload = source.as_deref();
             let mut workspace = Some(&mut self.workspace);
-            let mut input = if !self.plan.defer_json && self.plan.capabilities.needs_worker {
+            let mut input = if !self.plan.defer_json && self.plan.needs_json {
                 payload
                     .map(|bytes| {
                         self.input_plan
@@ -132,9 +144,6 @@ impl<'a> Worker<'a> {
             } else {
                 None
             };
-            // The closure runs once, only if a reached expression refers to $meta.
-            let meta =
-                LazyCell::new(|| prepare_metadata(&mut self.metadata, metadata, metadata_fields));
             for (index, (expression, predicate)) in self
                 .plan
                 .drops
@@ -149,17 +158,7 @@ impl<'a> Worker<'a> {
                 )
                 .enumerate()
             {
-                if is_tombstone && !self.plan.defer_json {
-                    // Without --defer-json, source tombstones evaluate only
-                    // input-independent predicates (such as $meta.key checks).
-                    // Payload-dependent predicates and all projections are
-                    // skipped so surviving tombstones remain tombstones.
-                    if predicate.is_none()
-                        || expression.input_dependency() != InputDependency::Independent
-                    {
-                        continue;
-                    }
-                }
+                let index = index + self.plan.metadata_gates.len();
                 if input.is_none()
                     && expression.input_dependency() == InputDependency::MayRequireInput
                 {
@@ -173,15 +172,9 @@ impl<'a> Worker<'a> {
                 }
                 let meta = self.plan.uses_metadata(index).then(|| *meta);
                 if let Some(predicate) = predicate {
-                    let value = evaluate(expression, input.as_ref(), index, meta)
-                        .and_then(Evaluation::single)
-                        .map_err(|error| evaluation_error(&predicate.origin, error.to_string()))?;
-                    let matched = value.as_ref().and_then(jx::Value::as_bool).ok_or_else(|| {
-                        evaluation_error(&predicate.origin, "result must be a Boolean".to_owned())
-                    })?;
-                    if matched == predicate.trigger {
+                    if predicate_matches(predicate, input.as_ref(), index, meta)? {
                         return Ok(Some(
-                            if index < self.plan.drops.len() || self.plan.drop_tombstones {
+                            if index < self.plan.metadata_gates.len() + self.plan.drops.len() {
                                 Action::Drop
                             } else {
                                 Action::Tombstone
@@ -253,9 +246,7 @@ impl<'a> Worker<'a> {
             Ok(None) => {}
         }
         let source_length = source.as_ref().map(Vec::len);
-        if (self.plan.projection.is_none() || (is_tombstone && !self.plan.defer_json))
-            && (!self.embeds_json || source_length.is_none())
-        {
+        if self.plan.projection.is_none() && (!self.embeds_json || source_length.is_none()) {
             return evaluation_result(
                 Ok(match source.take() {
                     Some(bytes) => Action::PassThrough(PassPayload::Exact(bytes)),
@@ -311,6 +302,21 @@ fn evaluate<'e, 'i>(
             }
         }
     }
+}
+
+fn predicate_matches<'e, 'i>(
+    predicate: &'e Predicate,
+    input: Option<&PreparedInput<'_, 'e, 'i>>,
+    index: usize,
+    metadata: Option<RawJson<'i>>,
+) -> Result<bool, TransformError> {
+    let value = evaluate(&predicate.expression, input, index, metadata)
+        .and_then(Evaluation::single)
+        .map_err(|error| evaluation_error(&predicate.origin, error.to_string()))?;
+    let matched = value.as_ref().and_then(jx::Value::as_bool).ok_or_else(|| {
+        evaluation_error(&predicate.origin, "result must be a Boolean".to_owned())
+    })?;
+    Ok(matched == predicate.trigger)
 }
 
 fn metadata_options<'e, 'i>(metadata: Option<RawJson<'i>>) -> EvaluationOptions<'e, 'i> {
