@@ -18,7 +18,7 @@ use signal_hook::{
 };
 
 use crate::{
-    cli::{OutputPlan, RuntimeConfig},
+    cli::{OutputPlan, RuntimeConfig, WorkerThreads},
     kafka::{KafkaInput, MAX_REUSABLE_PAYLOAD_CAPACITY, OwnedRecord, PayloadBuffers, PollEvent},
     output::{self, EmittedAction, Header, OutputRecord, Payload, Timestamp},
     transform::jsonata::{self, Action, ExecutionIssue, PassPayload, TransformError},
@@ -451,6 +451,23 @@ impl PollerBuffer {
     }
 }
 
+fn worker_threads(config: &RuntimeConfig, pollers: usize) -> usize {
+    if !config.needs_worker() {
+        return 0;
+    }
+    let max_inflight = config.limits.max_inflight_records;
+    match config.threads {
+        WorkerThreads::Exact(threads) => threads.min(max_inflight),
+        WorkerThreads::Auto => evaluator_count(
+            thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(1),
+            pollers,
+            max_inflight,
+        ),
+    }
+}
+
 fn evaluator_count(parallelism: usize, pollers: usize, max_inflight: usize) -> usize {
     parallelism
         .saturating_sub(pollers.saturating_add(1))
@@ -480,17 +497,7 @@ pub fn run_pipeline(
     let writer_aborted = Arc::new(AtomicBool::new(false));
     let shared_admission = Arc::new(SharedAdmission::new(config.limits, config.count_limit));
     let needs_worker = config.needs_worker();
-    let evaluators = if needs_worker {
-        evaluator_count(
-            thread::available_parallelism()
-                .map(usize::from)
-                .unwrap_or(1),
-            inputs.len(),
-            capacity,
-        )
-    } else {
-        0
-    };
+    let evaluators = worker_threads(config, inputs.len());
     let input_plan = config.transform.input_plan();
 
     thread::scope(|scope| {
@@ -1486,6 +1493,34 @@ mod tests {
     }
 
     #[test]
+    fn explicit_threads_set_the_evaluator_count_within_admission() {
+        assert_eq!(
+            worker_threads(&config(&["--threads", "2", "--drop-if", "false"]), 1),
+            2
+        );
+        assert_eq!(
+            worker_threads(
+                &config(&[
+                    "--threads",
+                    "64",
+                    "--max-inflight-records",
+                    "4",
+                    "--max-inflight-per-partition",
+                    "4",
+                    "--project",
+                    "id",
+                ]),
+                1
+            ),
+            4
+        );
+        assert_eq!(worker_threads(&config(&["--threads", "2"]), 1), 0);
+        let auto = config(&["--drop-if", "false"]);
+        let cpus = thread::available_parallelism().map_or(1, usize::from);
+        assert_eq!(worker_threads(&auto, 3), evaluator_count(cpus, 3, 8192));
+    }
+
+    #[test]
     fn automatic_evaluators_leave_capacity_for_polling_and_output() {
         assert_eq!(evaluator_count(10, 1, 8192), 8);
         assert_eq!(evaluator_count(10, 4, 8192), 5);
@@ -1537,7 +1572,7 @@ mod tests {
         let config = config(&[
             "-J",
             "--envelope-payload",
-            "value",
+            "json",
             "--project",
             r#"{"id":id}"#,
         ]);
@@ -1954,29 +1989,14 @@ mod tests {
     }
 
     #[test]
-    fn deferred_metadata_workers_preserve_order_and_release_source_storage() {
+    fn metadata_gate_workers_preserve_order_and_release_source_storage() {
         for unordered in [false, true] {
-            let mut arguments = vec![
-                "--defer-json",
-                "--project",
-                "$meta.offset",
-                "-f",
-                "%o:%L:%s\\n",
-            ];
+            let mut arguments = vec!["--meta-if", "$meta.offset >= '0'", "-f", "%o:%L:%s\\n"];
             if unordered {
                 arguments.push("--unordered");
             }
             let config = config(&arguments);
             assert!(config.needs_worker());
-            assert_eq!(
-                config
-                    .transform
-                    .projection
-                    .as_ref()
-                    .unwrap()
-                    .input_dependency(),
-                jx::InputDependency::Independent
-            );
             let (work_tx, work_rx) = bounded(3);
             for (sequence, payload) in [Some(b"bad".to_vec()), None, Some(vec![])]
                 .into_iter()
@@ -2031,9 +2051,9 @@ mod tests {
             assert_eq!(
                 output,
                 if unordered {
-                    b"2:0:\"2\"\n1:-1:\"1\"\n0:3:\"0\"\n".as_slice()
+                    b"2:0:\n1:-1:\n0:3:bad\n".as_slice()
                 } else {
-                    b"0:3:\"0\"\n1:-1:\"1\"\n2:0:\"2\"\n"
+                    b"0:3:bad\n1:-1:\n2:0:\n"
                 }
             );
             let releases = release_rx.iter().flatten().collect::<Vec<_>>();

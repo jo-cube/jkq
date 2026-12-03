@@ -92,7 +92,7 @@ These invariants must remain true unless the owning behavior or architecture doc
 - Consumption uses direct partition assignment only.
 - One invocation consumes one topic and directly assigns either explicitly selected partitions or every partition discovered at startup.
 - Each assigned partition has one Kafka consumer, except explicit unordered bounded range sharding, where non-overlapping half-open ranges have independent owners.
-- Existing Kafka tombstones bypass JSON parsing, payload-dependent predicates, and projections by default (while input-independent metadata predicates evaluate on them unless `--drop-tombstones` is set) and remain tombstones if they survive.
+- Metadata gates see every record without parsing JSON. Source Kafka tombstones are then dropped by `--drop-tombstones` or emitted unchanged, bypassing validation, payload predicates, and projections.
 - Every non-tombstone input produces exactly one action: drop, tombstone, pass through, or project.
 - One input record never expands into multiple output records.
 - `-c` counts admitted Kafka input records, including records later dropped or tombstoned.

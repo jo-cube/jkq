@@ -7,15 +7,13 @@ const FAIL: ErrorPolicies = ErrorPolicies {
 };
 
 fn make_plan(drops: &[&str], tombstones: &[&str], projection: Option<&str>) -> TransformPlan {
-    let mut plan = super::tests::plan(
+    super::tests::plan(
         drops,
         tombstones,
         projection,
         Some(r#"{"code":"$meta.offset","n":7}"#),
         false,
-    );
-    plan.defer_json = true;
-    plan
+    )
 }
 
 fn metadata(value_length: Option<usize>) -> SourceMetadata<'static> {
@@ -67,7 +65,7 @@ fn metadata_preserves_binary_bytes_duplicate_headers_and_large_offsets() {
         ..metadata(Some(1))
     };
     let action = Worker::new(&plan, &input_plan, false, 16 * 1024)
-        .execute_report(&mut Some(vec![0xff]), &metadata, FAIL)
+        .execute_report(&mut Some(b"{}".to_vec()), &metadata, FAIL)
         .unwrap()
         .action;
     assert_eq!(action, Action::Project(br#"{"topic":"events","partition":2,"offset":"9007199254740993","timestamp":1720000000000,"timestampType":"logAppendTime","key":"/w==","keyEncoding":"base64","keyLength":1,"headers":[{"name":"x","value":null,"valueEncoding":null,"valueLength":-1},{"name":"x","value":"","valueEncoding":"utf8","valueLength":0},{"name":"x","value":"/wA=","valueEncoding":"base64","valueLength":2}],"valueLength":1,"isTombstone":false}"#.to_vec()));
@@ -82,35 +80,24 @@ fn source_tombstone_empty_bytes_and_json_null_remain_distinct() {
             r#"{"length":$meta.valueLength,"tombstone":$meta.isTombstone,"focus":$exists($),"root":$exists($$)}"#,
         ),
     );
-    for (source, expected) in [
-        (
-            None,
-            r#"{"length":-1,"tombstone":true,"focus":false,"root":false}"#,
-        ),
-        (
-            Some(b"null".as_slice()),
-            r#"{"length":4,"tombstone":false,"focus":true,"root":true}"#,
-        ),
-    ] {
-        assert_eq!(
-            run(&plan, source).unwrap(),
-            Action::Project(expected.as_bytes().to_vec())
-        );
-    }
+    assert_eq!(
+        run(&plan, Some(b"null")).unwrap(),
+        Action::Project(br#"{"length":4,"tombstone":false,"focus":true,"root":true}"#.to_vec())
+    );
     assert!(matches!(
         run(&plan, Some(b"")),
         Err(TransformError::InvalidJson(_))
     ));
-    let lengths = plan_only_metadata();
-    for (source, expected) in [
-        (None, b"[-1,true]".as_slice()),
-        (Some(b"".as_slice()), b"[0,false]"),
-        (Some(b"null".as_slice()), b"[4,false]"),
-    ] {
-        assert_eq!(
-            run(&lengths, source).unwrap(),
-            Action::Project(expected.to_vec())
-        );
+    assert_eq!(run(&plan, None).unwrap(), Action::Tombstone);
+    let lengths = super::tests::cli_plan(&[
+        "--meta-if",
+        "$meta.valueLength >= -1 and ($meta.isTombstone = ($meta.valueLength = -1))",
+    ]);
+    for source in [None, Some(b"".as_slice()), Some(b"null".as_slice())] {
+        let expected = source.map_or(Action::Tombstone, |bytes| {
+            Action::PassThrough(PassPayload::Exact(bytes.to_vec()))
+        });
+        assert_eq!(run(&lengths, source).unwrap(), expected);
     }
 }
 
@@ -119,41 +106,23 @@ fn plan_only_metadata() -> TransformPlan {
 }
 
 #[test]
-fn eager_defaults_and_drop_tombstones_keep_precedence() {
-    // Metadata-only predicates evaluate on source tombstones by default.
-    let mut plan = make_plan(&["$meta.isTombstone"], &[], Some("$meta.offset"));
-    plan.defer_json = false;
-    assert_eq!(run(&plan, None).unwrap(), Action::Drop);
-    // Non-tombstone records still undergo eager JSON validation without --defer-json.
-    assert!(matches!(
-        run(&plan, Some(b"bad")),
-        Err(TransformError::InvalidJson(_))
-    ));
-    // Surviving source tombstones bypass projection without --defer-json, even
-    // when the projection is metadata-only; --defer-json opts into projecting them.
-    let mut project_only = make_plan(&[], &[], Some("$meta.offset"));
-    project_only.defer_json = false;
-    assert_eq!(run(&project_only, None).unwrap(), Action::Tombstone);
-    project_only.defer_json = true;
-    assert_eq!(
-        run(&project_only, None).unwrap(),
-        Action::Project(br#""9007199254740993""#.to_vec())
-    );
-    // --drop-tombstones still drops source tombstones before any expression.
-    plan.defer_json = true;
-    plan.drop_tombstones = true;
-    plan.projection = Some(
-        jx::CompileOptions::default()
-            .compile("$error('unreachable')")
-            .unwrap(),
-    );
-    assert_eq!(run(&plan, None).unwrap(), Action::Drop);
+fn payload_metadata_never_sees_source_tombstones() {
+    for flag in [
+        "--keep-if",
+        "--drop-if",
+        "--tombstone-if",
+        "--tombstone-unless",
+        "--project",
+    ] {
+        let plan = super::tests::cli_plan(&[flag, "$error('unreachable')"]);
+        assert_eq!(run(&plan, None).unwrap(), Action::Tombstone);
+    }
 }
 
 #[test]
 fn compacted_topic_key_filter_and_combined_expression_tombstone_contract() {
     let split = super::tests::cli_plan(&[
-        "--keep-if",
+        "--meta-if",
         "$meta.key = 'user-42'",
         "--keep-if",
         "status = 'active'",
@@ -171,7 +140,7 @@ fn compacted_topic_key_filter_and_combined_expression_tombstone_contract() {
         key: Some(b"user-42"),
         ..metadata(None)
     };
-    // Other keys' tombstones are dropped by the metadata-only predicate #1.
+    // Other keys' tombstones are dropped by the metadata gate.
     assert_eq!(
         worker
             .execute_report(&mut None, &other_meta, FAIL)
@@ -229,29 +198,16 @@ fn compacted_topic_key_filter_and_combined_expression_tombstone_contract() {
 }
 
 #[test]
-fn deferred_predicates_short_circuit_without_reordering_stages() {
-    let early = make_plan(
-        &["$meta.partition = 2", "$error('unreachable')"],
-        &["missing"],
-        Some("missing"),
-    );
+fn metadata_gates_short_circuit_before_validation_and_payload_stages() {
+    let early = super::tests::cli_plan(&[
+        "--drop-if",
+        "$error('payload')",
+        "--meta-if",
+        "$meta.partition != 2",
+    ]);
     assert_eq!(run(&early, Some(b"not JSON")).unwrap(), Action::Drop);
-    let later = make_plan(&["id = 2", "$meta.partition = 2"], &[], None);
-    assert!(matches!(
-        run(&later, Some(b"not JSON")),
-        Err(TransformError::InvalidJson(_))
-    ));
-    let stages = make_plan(
-        &["$meta.partition = 3", "id = 2"],
-        &["$meta.partition = 2", "$error('unreachable')"],
-        Some("$error('unreachable')"),
-    );
-    assert_eq!(run(&stages, Some(br#"{"id":2}"#)).unwrap(), Action::Drop);
-    assert_eq!(
-        run(&stages, Some(br#"{"id":1}"#)).unwrap(),
-        Action::Tombstone
-    );
-    let error_first = make_plan(&["$error('early')", "id = 2"], &[], None);
+    let error_first =
+        super::tests::cli_plan(&["--drop-if", "true", "--meta-if", "$error('early')"]);
     assert!(
         matches!(run(&error_first, Some(b"bad")), Err(TransformError::Evaluation {message,..}) if message.contains("early"))
     );
@@ -309,15 +265,12 @@ fn lexical_shadowing_dynamic_eval_and_record_isolation_use_fresh_bindings() {
         run(&callback, Some(b"bad")),
         Err(TransformError::InvalidJson(_))
     ));
-    assert_eq!(
-        run(&callback, None).unwrap(),
-        Action::Project(b"false".to_vec())
-    );
+    assert_eq!(run(&callback, None).unwrap(), Action::Tombstone);
 }
 
 #[test]
 fn skipped_preparation_preserves_passthrough_and_reached_error_policies() {
-    let plan = make_plan(&["$meta.partition = 3"], &[], None);
+    let plan = super::tests::cli_plan(&["--meta-if", "$meta.partition != 3"]);
     assert_eq!(
         run(&plan, Some(b" \xff ")).unwrap(),
         Action::PassThrough(PassPayload::Exact(b" \xff ".to_vec()))
@@ -350,7 +303,7 @@ fn skipped_preparation_preserves_passthrough_and_reached_error_policies() {
 }
 
 #[test]
-fn absent_input_serialization_rolls_back_and_keeps_evaluation_error_precedence() {
+fn metadata_serialization_rolls_back_and_keeps_evaluation_error_precedence() {
     let mut plan = make_plan(
         &[],
         &[],
@@ -359,7 +312,7 @@ fn absent_input_serialization_rolls_back_and_keeps_evaluation_error_precedence()
     let input_plan = plan.input_plan();
     let mut worker = Worker::new(&plan, &input_plan, false, 16 * 1024);
     let error = worker
-        .execute_report(&mut None, &metadata(None), FAIL)
+        .execute_report(&mut Some(b"{}".to_vec()), &metadata(Some(2)), FAIL)
         .unwrap_err();
     assert!(matches!(error, TransformError::Evaluation {message,..} if message.contains("late")));
     assert!(worker.output.is_empty());
@@ -367,16 +320,16 @@ fn absent_input_serialization_rolls_back_and_keeps_evaluation_error_precedence()
     drop(input_plan);
     plan = plan_only_metadata();
     assert_eq!(
-        run(&plan, None).unwrap(),
-        Action::Project(b"[-1,true]".to_vec())
+        run(&plan, Some(b"{}")).unwrap(),
+        Action::Project(b"[2,false]".to_vec())
     );
-    for expression in ["$meta.missing", "[$meta.offset,function(){1}]"] {
+    for expression in ["$meta.key.missing", "[$meta.offset,function(){1}]"] {
         let plan = make_plan(&[], &[], Some(expression));
         let input_plan = plan.input_plan();
         let mut worker = Worker::new(&plan, &input_plan, false, 16 * 1024);
         assert!(
             worker
-                .execute_report(&mut None, &metadata(None), FAIL)
+                .execute_report(&mut Some(b"{}".to_vec()), &metadata(Some(2)), FAIL)
                 .is_err()
         );
         assert!(worker.output.is_empty());
@@ -385,7 +338,7 @@ fn absent_input_serialization_rolls_back_and_keeps_evaluation_error_precedence()
 
 #[test]
 fn metadata_scratch_is_lazy_and_does_not_retain_oversized_headers() {
-    let plan = make_plan(&["true"], &[], Some("$meta"));
+    let plan = super::tests::cli_plan(&["--meta-if", "false", "--project", "$meta"]);
     let input_plan = plan.input_plan();
     let mut worker = Worker::new(&plan, &input_plan, false, 128);
     let headers = [Header {
@@ -406,13 +359,14 @@ fn metadata_scratch_is_lazy_and_does_not_retain_oversized_headers() {
     assert_eq!(worker.metadata.capacity(), 0);
     // A plan that only demands valueLength/isTombstone skips encoding the 8 KiB header
     // and reuses its small metadata scratch buffer.
-    let plan = plan_only_metadata();
+    let plan =
+        super::tests::cli_plan(&["--meta-if", "$meta.valueLength >= -1 and $meta.isTombstone"]);
     let input_plan = plan.input_plan();
     let mut worker = Worker::new(&plan, &input_plan, false, 128);
     assert!(worker.execute_report(&mut None, &metadata, FAIL).is_ok());
     assert!(worker.metadata.capacity() > 0 && worker.metadata.capacity() <= 128);
     // A plan that reads $meta.headers encodes the oversized header and discards scratch.
-    let with_headers = make_plan(&[], &[], Some("$count($meta.headers)"));
+    let with_headers = super::tests::cli_plan(&["--meta-if", "$count($meta.headers) = 1"]);
     let input_plan = with_headers.input_plan();
     let mut worker = Worker::new(&with_headers, &input_plan, false, 128);
     assert_eq!(
@@ -420,26 +374,21 @@ fn metadata_scratch_is_lazy_and_does_not_retain_oversized_headers() {
             .execute_report(&mut None, &metadata, FAIL)
             .unwrap()
             .action,
-        Action::Project(b"1".to_vec())
+        Action::Tombstone
     );
     assert_eq!(worker.metadata.capacity(), 0);
 }
 
 #[test]
-fn metadata_projection_and_json_value_passthrough_have_separate_input_requirements() {
-    for (projection, drop, expected) in [
-        (
-            Some("$meta.offset"),
-            "false",
-            Some(Action::Project(br#""9007199254740993""#.to_vec())),
-        ),
-        (None, "true", Some(Action::Drop)),
-        (None, "false", None),
-    ] {
-        let plan = make_plan(&[drop], &[], projection);
+fn metadata_gate_and_json_envelope_have_separate_input_requirements() {
+    for (gate, expected) in [("false", Some(Action::Drop)), ("true", None)] {
+        let plan = super::tests::cli_plan(&["--meta-if", gate]);
         let input_plan = plan.input_plan();
-        let mut worker = Worker::new(&plan, &input_plan, true, 16 * 1024);
-        let result = worker.execute_report(&mut Some(b"bad".to_vec()), &metadata(Some(3)), FAIL);
+        let result = Worker::new(&plan, &input_plan, true, 16 * 1024).execute_report(
+            &mut Some(b"bad".to_vec()),
+            &metadata(Some(3)),
+            FAIL,
+        );
         match expected {
             Some(expected) => assert_eq!(result.unwrap().action, expected),
             None => assert!(matches!(result, Err(TransformError::InvalidJson(_)))),
@@ -466,8 +415,8 @@ fn bound_projection_consumes_late_errors_and_reuses_rolled_back_output() {
             value: None,
         },
     ];
-    for source in [None, Some(b"{}".to_vec())] {
-        let mut source = source;
+    {
+        let mut source = Some(b"{}".to_vec());
         let metadata = SourceMetadata {
             headers: &headers,
             ..metadata(source.as_ref().map(Vec::len))

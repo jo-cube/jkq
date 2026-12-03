@@ -93,12 +93,72 @@ fn wait_until_polling(
 }
 
 #[test]
+fn startup_metadata_diagnostics_name_the_option_and_respect_quiet() {
+    let base = ["-b", "x", "-t", "t", "--check"];
+    for flag in [
+        "--meta-if",
+        "--keep-if",
+        "--drop-if",
+        "--tombstone-if",
+        "--tombstone-unless",
+        "--project",
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_jkq"))
+            .args(base)
+            .args([flag, "$meta.kye"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains(flag) && stderr.contains("kye"), "{stderr}");
+    }
+    for quiet in [false, true] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_jkq"));
+        command.args(base).args([
+            "--keep-if",
+            "$meta.key = 'u'",
+            "--tombstone-if",
+            "$meta.partition = 1",
+            "--drop-if",
+            "id = 1",
+        ]);
+        if quiet {
+            command.arg("-q");
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success());
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(
+            stderr.matches("use --meta-if").count(),
+            if quiet { 0 } else { 2 },
+            "{stderr}"
+        );
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_jkq"))
+        .args(base)
+        .args([
+            "--meta-if",
+            "$meta.partition = 0",
+            "--project",
+            "$meta.offset",
+            "--keep-if",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
 fn broken_pipe_is_quiet_success() {
     let fixture = Fixture::new("broken-pipe");
     fixture.produce(br#"{"value":1}"#);
     let mut child = fixture
         .command()
-        .args(["--snapshot", "-f", "%s"])
+        .args(["-f", "%s"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -111,20 +171,18 @@ fn broken_pipe_is_quiet_success() {
 }
 
 #[test]
-fn deferred_metadata_processes_invalid_payloads_before_payload_errors() {
+fn metadata_gate_processes_invalid_payloads_before_payload_errors() {
     let fixture = Fixture::new("deferred-process");
     fixture.produce(b"not JSON");
     fixture.produce(br#"{"id":1}"#);
     let child = fixture
         .command()
         .args([
-            "--snapshot",
-            "--defer-json",
             "--on-invalid-json",
             "fail",
             "--tombstone-unless",
             "id = 1",
-            "--drop-unless",
+            "--meta-if",
             "$meta.offset != '0'",
             "--drop-if",
             "id = 2",
@@ -141,7 +199,7 @@ fn deferred_metadata_processes_invalid_payloads_before_payload_errors() {
     assert!(output.stderr.is_empty(), "{output:?}");
     let child = fixture
         .command()
-        .args(["--snapshot", "--project", "$meta.offset"])
+        .args(["--project", "$meta.offset"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -154,6 +212,36 @@ fn deferred_metadata_processes_invalid_payloads_before_payload_errors() {
             .unwrap()
             .contains("invalid JSON")
     );
+}
+
+#[test]
+fn empty_startup_range_suggests_follow_unless_quiet_or_explicitly_bounded() {
+    let fixture = Fixture::new("empty-range-hint");
+    fixture.produce(b"{}");
+    for (arguments, hint) in [
+        (vec!["-o", "end"], true),
+        (vec!["-o", "end", "-q"], false),
+        (vec!["--end-offset", "0"], false),
+    ] {
+        let output = wait(
+            fixture
+                .command()
+                .args(&arguments)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        assert!(output.status.success(), "{arguments:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{arguments:?}: {output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        if hint {
+            assert_eq!(stderr.lines().count(), 1, "{stderr}");
+            assert!(stderr.contains("use --follow"), "{stderr}");
+        } else {
+            assert!(stderr.is_empty(), "{arguments:?}: {stderr}");
+        }
+    }
 }
 
 #[test]
@@ -246,7 +334,7 @@ fn first_termination_signal_drains_and_uses_signal_exit_code() {
     for (signal, expected) in [("-INT", 130), ("-TERM", 143)] {
         let child = fixture
             .command()
-            .args(["--stats-interval", "100ms"])
+            .args(["--follow", "--stats-interval", "100ms"])
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
@@ -283,7 +371,7 @@ fn first_signal_drains_projected_output_and_preserves_exit_status() {
     for (signal, status) in [("-INT", 130), ("-TERM", 143)] {
         let mut child = fixture
             .command()
-            .args(["--project", "payload"])
+            .args(["--follow", "--project", "payload"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -334,7 +422,7 @@ fn second_termination_signal_forces_a_blocked_writer_to_exit() {
     {
         let child = fixture
             .command()
-            .args(["--stats-interval", "100ms"])
+            .args(["--follow", "--stats-interval", "100ms"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -375,7 +463,6 @@ fn range_sharding_drains_on_signal_and_treats_broken_pipe_as_success() {
         fixture.produce(&payload);
     }
     let args = [
-        "--snapshot",
         "--range-sharding",
         "--unordered",
         "--consumers",
@@ -508,8 +595,7 @@ fn startup_signals_interrupt_unavailable_broker_metadata_discovery() {
     for (signal, expected) in [("-INT", 130), ("-TERM", 143)] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
-        let mut child =
-            StartupProcess::spawn(&listener.local_addr().unwrap().to_string(), &["--snapshot"]);
+        let mut child = StartupProcess::spawn(&listener.local_addr().unwrap().to_string(), &[]);
         let mut connection = None;
         child.wait_until(|| match listener.accept() {
             Ok((stream, _)) => {
@@ -536,8 +622,8 @@ fn startup_signals_interrupt_watermarks_and_timestamp_resolution() {
     const LIST_OFFSETS: i16 = 2;
 
     for arguments in [
-        vec!["-p", "0", "--snapshot"],
-        vec!["-p", "0", "-o", "s@1", "--snapshot"],
+        vec!["-p", "0"],
+        vec!["-p", "0", "-o", "s@1"],
         vec!["-p", "0", "-o", "e@2"],
     ] {
         for (signal, expected) in [("-INT", 130), ("-TERM", 143)] {
@@ -607,10 +693,7 @@ fn slow_snapshot_startup_preserves_metadata_watermarks_and_timestamps() {
         ._cluster
         .broker_round_trip_time(1, Duration::from_millis(250))
         .unwrap();
-    for arguments in [
-        vec!["--snapshot", "-o", "s@1"],
-        vec!["-o", "s@1", "-o", "e@2"],
-    ] {
+    for arguments in [vec!["-q", "-o", "s@1"], vec!["-o", "s@1", "-o", "e@2"]] {
         let output = wait(
             Command::new(env!("CARGO_BIN_EXE_jkq"))
                 .args(["-b", &fixture.brokers, "-t", fixture.topic])

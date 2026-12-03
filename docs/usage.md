@@ -1,8 +1,11 @@
 # Usage
 
 `jkq` consumes one Kafka topic through direct partition assignment, transforms
-JSON values, and writes record data to stdout. Run `jkq --help` for the complete
-option list and `jkq --version` for the build version.
+JSON values, and writes record data to stdout. `jkq -h` lists the options in
+groups (source and range, selection and actions, output, errors, runtime, Kafka
+configuration) with the record pipeline and exit codes; `jkq --help` adds the
+pipeline details, offset forms, format placeholders, and examples.
+`jkq -V` prints the build version.
 
 Jump to [assignment and ranges](#assignment-and-ranges),
 [transforms](#transforms), [output](#output), [error policies](#error-policies),
@@ -43,11 +46,11 @@ partitions, and each partition has one consumer for the complete run.
 
 For bounded scans with too few partitions to use the requested consumers,
 `--range-sharding` splits each partition's offset interval into disjoint
-half-open subranges. It requires `--unordered` and `--snapshot` or a fixed end
-boundary. Ordered runs retain their existing behavior.
+half-open subranges. It requires `--unordered` and a fixed end: the default
+startup end, `--end-offset`, or `e@...`; not `-e` or `--follow`. Ordered runs retain their existing behavior.
 
 ```sh
-jkq -b localhost:9092 -t events -p 0 --snapshot \
+jkq -b localhost:9092 -t events -p 0 \
   --range-sharding --unordered --consumers 4 -f '%p:%o:%s\n'
 ```
 
@@ -80,34 +83,42 @@ The default start is `beginning`. `-o, --offset` accepts:
 
 A successful timestamp lookup with no matching record resolves to the current
 high watermark. A failed partition lookup is a startup error, even with
-`--on-kafka-error continue`. Absolute offsets are passed directly to Kafka.
-When a fixed end or snapshot is at or before the start, the partition is an
-empty range and completes without polling. Otherwise, an unavailable start is
+`--on-kafka-error skip`. Absolute offsets are passed directly to Kafka.
+When a fixed end is at or before the start, the partition is an empty range
+and completes without polling. Otherwise, an unavailable start is
 reported if Kafka rejects it; `jkq` does not reset it to the beginning or end.
 
-`--end-offset <offset>` sets an exclusive offset end for every assigned
-partition. It cannot be combined with `e@...`.
+By default jkq is bounded: it captures each partition's high watermark at
+startup as a fixed exclusive end (the snapshot boundary), reads up to it, and
+exits. Records appended after capture are not included. If every partition's
+captured range is empty, for example with `-o end`, jkq exits at once and
+prints a one-line hint on stderr suggesting `--follow` (`-q` silences it).
 
-Termination controls:
+End controls (at most one end applies):
+
+- `--end-offset <offset>` sets an exclusive offset end for every assigned
+  partition. It cannot be combined with `e@...`.
+- `-o e@...` sets an exclusive timestamp end.
+- `-e, --exit-at-end` ends each partition at its current end when jkq reaches
+  it, rather than the end captured at startup, so records appended while jkq
+  reads are included.
+- `--follow` never ends; jkq keeps reading new records until interrupted. It
+  cannot be combined with `-e`, `--end-offset`, `e@...`, or `--range-sharding`.
+
+Count limits apply with any end:
 
 - `-c, --count <n>` stops after admitting `n` input records across all
   partitions. Tombstones and records later dropped still count.
 - `--count-per-partition <n>` stops each partition after admitting `n` input
   records from that partition. It cannot be combined with `--count`; tombstones
   and records later dropped still count.
-- `-e, --exit-at-end` exits after all partitions reach their current ends and
-  admitted work drains.
-- `--snapshot` captures each startup high watermark as a fixed exclusive end.
-  Records appended after capture are not included.
-- An explicit end or snapshot implies `--exit-at-end`.
 
-`--snapshot` cannot be combined with an explicit end. All start and end
-positions apply to every assigned partition.
+All start and end positions apply to every assigned partition.
 
 An explicit end ahead of the current log waits until the delivered partition EOF
 or a record reaches that exclusive boundary. EOF uses the offset carried by the
 Kafka event, so later appends cannot make an earlier EOF finish the range.
-With `isolation.level=read_committed`, snapshot ends are queried at the last
+With `isolation.level=read_committed`, startup ends are queried at the last
 stable offset and exclude open transactions. An explicit end beyond that offset
 can wait until a transaction commits or aborts. Ranges are offset boundaries,
 not wall-clock deadlines.
@@ -117,7 +128,7 @@ not wall-clock deadlines.
 Transform options are compiled before consumption:
 
 ```sh
-jkq -b localhost:9092 -t events -p 0 --snapshot \
+jkq -b localhost:9092 -t events -p 0 \
   --vars '{"tenant":"acme","cutoff":1000,"statuses":["open","pending"]}' \
   --keep-if 'tenant = $vars.tenant and status in $vars.statuses' \
   --tombstone-if 'deleted = true' \
@@ -129,64 +140,56 @@ jkq -b localhost:9092 -t events -p 0 --snapshot \
 ```
 
 All expressions use native [JSONata](https://jsonata.org/) syntax and semantics.
-Every predicate and projection option also has a `-file` counterpart
-(`--drop-if-file`, `--drop-unless-file`, `--keep-if-file`,
-`--tombstone-if-file`, `--tombstone-unless-file`, and `--project-file`) that
-reads UTF-8 JSONata source from disk. `--project` and `--project-file` are
-mutually exclusive; predicate file options participate in command-line order
-alongside inline predicates.
+A value that starts with `@` is read from that UTF-8 file instead, for every
+predicate, `--project`, and `--vars`: `--keep-if @active.jsonata`,
+`--project @shape.jsonata`, `--vars @policy.json`. No JSONata expression or
+JSON object starts with `@`, so inline values need no escaping. File-sourced
+predicates keep their command-line position among inline predicates, and
+diagnostics name the file, for example `--keep-if @active.jsonata #1`.
 
 `--vars <object>` accepts one strict JSON object and binds it as `$vars` for
-every expression. `--vars-file <path>` reads the same object from a UTF-8 file;
-the two options are mutually exclusive. File errors, invalid JSON, and
-non-object roots are startup errors and are also rejected by `--check`.
+every expression; `--vars @path` reads it from a file. File errors, invalid
+UTF-8, invalid JSON, and non-object roots are startup errors that name the
+option and file path; they are also rejected by `--check`.
 Expressions access values through paths such as `$vars.tenant`,
 `$vars.policy.cutoff`, and `$vars["non-identifier"]`. Referencing `$vars`
 without supplying it evaluates as JSONata `Undefined`.
 
-For each non-tombstone input, `jkq`:
+Each record follows this fixed pipeline, independent of flag order:
 
-1. evaluates `--drop-if`, `--drop-unless`, and `--keep-if` predicates (and their
-   `-file` variants) together in command-line order, dropping the record on the
-   first trigger;
-2. evaluates `--tombstone-if` and `--tombstone-unless` predicates (and their
-   `-file` variants) together in command-line order, tombstoning the record on
-   the first trigger, or dropping it when `--drop-tombstones` is set;
-3. applies the optional `--project` / `--project-file` expression to surviving
-   records;
-4. otherwise passes the source payload through, preserving its exact bytes
-   unless `--envelope-payload value` is selected.
+1. `--meta-if` gates run in order without parsing JSON, including on source
+   tombstones. Only `$meta` and `$vars` are bound; all gates must return true.
+   A gate that may read the payload is a startup error (exit 2); move payload
+   checks to `--keep-if`.
+2. Source tombstones are dropped by `--drop-tombstones`, otherwise emitted
+   unchanged. They skip stages 3–5.
+3. JSON is validated once when a payload stage, `-J --envelope-payload json`,
+   or `--validate-json` needs it.
+4. `--keep-if`/`--drop-if` run in command-line order, then `--tombstone-if`,
+   then `--tombstone-unless`. The first trigger wins.
+5. `--project` reshapes survivors; otherwise exact source bytes pass through
+   (JSON-payload envelopes compact them).
 
-All predicate options are repeatable. `--drop-if` and `--tombstone-if` trigger
-only on Boolean `true`; `--drop-unless`, `--keep-if`, and `--tombstone-unless`
-trigger only on Boolean `false`. Missing, null, and non-Boolean results are
-evaluation errors. Each stage stops at its first trigger, and the drop stage
-always runs before the tombstone stage. JSONata truthiness is not applied at
-this external boundary. In JSONata, comparing a missing field with `!=` (such as
-`tenant != "acme"`) evaluates to `false`, which silently keeps records missing
-that field; prefer positive filters like `--keep-if 'tenant = "acme"'` or
-`--drop-if '$not(tenant = "acme")'`.
+Every expression's statically known `$meta` fields are checked at startup.
+An unknown field such as `$meta.kye` fails with exit 2, naming the option and
+field. Dynamic access (jx `BindingDemand::All`) skips this check.
+A payload predicate that reads only metadata warns that it never sees
+source tombstones and suggests `--meta-if`; `-q` silences the warning.
 
-**Source tombstones and metadata predicates:**
+All predicate options are repeatable and require strict Booleans. `--drop-if`
+and `--tombstone-if` trigger on true; `--meta-if`, `--keep-if`, and
+`--tombstone-unless` trigger on false. Missing, null, and non-Boolean results
+are evaluation errors. `--drop-tombstones` affects source tombstones only;
+use `--drop-if` or a `drop` error policy to drop generated tombstones.
+JSONata truthiness is not applied at this boundary. Since a comparison such
+as `missing != "x"` returns false, prefer positive checks such as
+`--keep-if 'tenant = "acme"'`.
 
-- `--drop-tombstones` drops both source Kafka tombstones and predicate-generated
-  tombstones immediately.
-- Otherwise, predicates proven independent of the payload (such as
-  `--keep-if '$meta.key = "user-42"'`) evaluate on source tombstones by default,
-  so filtering a compacted topic by key or metadata drops tombstones for other
-  keys without requiring `--defer-json`.
-- Payload-dependent predicates and `--project` skip source tombstones by
-  default, so surviving tombstones remain tombstones instead of failing or being
-  rewritten into JSON.
-- **Combined metadata+payload expressions:** a single predicate that inspects
-  both metadata and payload (such as
-  `--keep-if '$meta.key = "user-42" and status = "active"'`) depends on the
-  payload and therefore skips source tombstones. Split metadata and payload
-  checks into separate flags when you want tombstones filtered by metadata too:
+Filter all records for a key, then filter only payloads for active status:
 
 ```sh
-jkq -b localhost:9092 -t users --snapshot \
-  --keep-if '$meta.key = "user-42"' \
+jkq -b localhost:9092 -t users \
+  --meta-if '$meta.key = "user-42"' \
   --keep-if 'status = "active"' \
   --project '{"id": id, "status": status}' -J
 ```
@@ -200,18 +203,13 @@ reference.
 
 `$meta` exposes source topic, partition, exact decimal-string offset, timestamp
 and type, binary-safe key and headers, original `valueLength`, and
-`isTombstone`, without replacing the payload root. Use `--defer-json` to skip
-validating payload JSON before metadata-only drops (for example over mixed or
-non-JSON topics), or to evaluate payload-dependent predicates and `--project`
-over source tombstones with absent input. `--drop-tombstones` still takes
-precedence. This mode changes validation and error ordering; see
-[source metadata and deferred JSON](expression-language.md#source-metadata-and-deferred-json)
-for field encodings, absent-input semantics, and error-policy details.
+`isTombstone`, without replacing the payload root. See
+[source metadata](expression-language.md#source-metadata) for field encodings.
+To inspect arbitrary payload bytes with metadata, use a metadata gate and `-f`:
 
 ```sh
-jkq -b localhost:9092 -t events --snapshot --defer-json \
-  --drop-if '$meta.partition = 2' \
-  --project '{"offset": $meta.offset, "bytes": $meta.valueLength}'
+jkq -b localhost:9092 -t events --meta-if '$meta.partition != 2' \
+  -f '%p:%o:%L\n'
 ```
 
 ## Output
@@ -274,7 +272,7 @@ non-tombstone action before `-f` writes the record. It accepts the same
 placeholders and escapes as `-f`:
 
 ```sh
-jkq -b localhost:9092 -t events -p 0 --snapshot \
+jkq -b localhost:9092 -t events -p 0 \
   --payload-format '{"partition":%p,"offset":%o,"payload":%s}' \
   -f '%k\t%S\t%s\n' \
   | pbl apply events --format kcat
@@ -314,7 +312,7 @@ encoding `"base64"`. Null uses a JSON null value, null encoding, and length
 `-1`. This keeps pass-through bytes exact and represents invalid JSON handled
 with the `pass` policy without changing the schema.
 
-`--envelope-payload value` embeds the post-transform payload as a JSON value:
+`--envelope-payload json` embeds the post-transform payload as a JSON value:
 
 ```json
 {"topic":"events","partition":0,"offset":42,"timestamp":null,"timestampType":null,"key":"key","keyEncoding":"utf8","keyLength":3,"headers":[],"action":"project","payload":{"id":1},"payloadEncoding":"json","payloadLength":8}
@@ -329,12 +327,12 @@ source text `null` and a projected JSON `null` have payload `null`, encoding
 `"json"`, and length `4`; a tombstone has payload `null`, null encoding, and
 length `-1`.
 
-JSON-value envelopes force JSON validation even when no expressions are used.
+JSON-payload envelopes force JSON validation even when no expressions are used.
 They cannot be combined with `--on-invalid-json pass`, because every emitted
 non-tombstone payload must retain the JSON-value schema.
 
-Envelope `timestamp` is an integer Unix epoch millisecond count by default.
-`-J --timestamp-format iso8601` instead emits a UTC string such as
+Envelope `timestamp` is an integer Unix epoch millisecond count by default
+(`--timestamp-format ms`). `-J --timestamp-format iso8601` instead emits a UTC string such as
 `"2024-01-02T03:04:05.006Z"`, always with three fractional-second digits and
 trailing `Z`. Missing timestamps remain `null`, and `timestampType` is unchanged.
 ISO output supports years `0000` through `9999`, including pre-epoch dates;
@@ -359,12 +357,12 @@ failures into an explicit action:
 |---|---|
 | `--on-invalid-json` | `fail`, `drop`, `tombstone`, `pass` |
 | `--on-eval-error` | `fail`, `drop`, `tombstone` |
-| `--on-kafka-error` | `fail`, `continue` |
+| `--on-kafka-error` | `fail`, `skip` |
 
 `pass` preserves the original payload exactly. It cannot be selected for
-invalid JSON with `--envelope-payload value`. Fatal Kafka state errors and
+invalid JSON with `--envelope-payload json`. Fatal Kafka state errors and
 offset errors reported while polling remain fatal even when
-`--on-kafka-error continue` is selected.
+`--on-kafka-error skip` is selected.
 
 JSONata compile errors are command-line errors. Runtime evaluation errors name
 the failing drop predicate, tombstone predicate, or projection. The pipeline
@@ -373,9 +371,12 @@ source payload contents, but native messages deliberately produced by JSONata
 expressions, such as `$error()` and `$assert()` messages, are preserved and may
 contain record data.
 
-Without `--defer-json`, when `--on-invalid-json` is omitted and no expression
-needs JSON, the identity path does not parse payloads. Supplying the option
-explicitly forces JSON validation, including for an otherwise identity transform.
+When no payload stage, JSON-payload envelope, or `--validate-json` needs JSON,
+payload bytes pass through without validation. `--on-invalid-json` only selects
+the action if validation fails; naming the policy does not enable validation.
+Use `--validate-json --on-invalid-json drop` to discard malformed payloads
+without evaluating a payload expression. Metadata gates and source tombstone
+handling always precede validation. `--on-eval-error` also covers metadata gates.
 
 ## Kafka Configuration
 
@@ -411,7 +412,7 @@ ssl.key.location=/path/to/client.key
 ```
 
 ```sh
-jkq -F kafka.properties -t events -p 0 --snapshot
+jkq -F kafka.properties -t events -p 0
 ```
 
 The official build includes TLS and client certificates through vendored
@@ -453,13 +454,15 @@ Ready records are batched, but a partial batch is dispatched before waiting
 for more Kafka input. `-u` additionally flushes stdout for each emitted record;
 without it the normal stdout buffer can delay small outputs.
 
-JSON evaluation uses an automatic shared evaluator pool, including parallel
-records from the same partition. There is no `--jobs` option. With `cpus` from
-Rust's available parallelism and `pollers` the actual active consumer count,
-the pool size is `max(1, ceil(cpus / 2), cpus - pollers - 1)`, capped by the
-global admitted-record limit. This leaves an allowance for polling and output
-without shrinking evaluation below half the available CPUs. Identity runs
-bypass the pool.
+JSON evaluation uses a shared pool of worker threads, including parallel
+records from the same partition. `--threads N` sets the pool size; the default
+`auto` uses, with `cpus` from Rust's available parallelism and `pollers` the
+actual active consumer count, `max(1, ceil(cpus / 2), cpus - pollers - 1)`.
+This leaves an allowance for polling and output without shrinking evaluation
+below half the available CPUs. Either way the pool is capped by
+`--max-inflight-records`. `--threads` counts only JSON workers: Kafka pollers
+(`--consumers`), the output writer, and librdkafka's own threads are extra.
+Identity runs bypass the pool and start no workers.
 
 Output remains ordered within each partition. `--unordered` emits transformed
 records as workers complete and removes that guarantee.
@@ -531,8 +534,8 @@ This predicate computes the key once, tombstones blacklisted records, lets the
 whitelist override the blacklist, and passes records in neither set:
 
 ```sh
-jkq -F kafka.properties -t events -p 0-31 --snapshot \
-  --vars-file policy.json \
+jkq -F kafka.properties -t events -p 0-31 \
+  --vars @policy.json \
   --tombstone-if '(
     $key := tenant & ":" & account;
     ($lookup($vars.blacklist, $key) = true) and
@@ -595,7 +598,7 @@ the downstream protocol has its own framing.
 
 Avoid `--unbuffered` on throughput-oriented runs. JSON envelopes are useful
 when their self-describing metadata is required; a focused `-f` format avoids
-encoding fields the downstream consumer does not use. JSON-value envelopes
+encoding fields the downstream consumer does not use. JSON-payload envelopes
 also compactly serialize pass-through payloads, so use that mode when the
 downstream consumer benefits from a typed JSON field.
 
@@ -611,7 +614,7 @@ limits a multi-partition run, increase `--consumers` while keeping the existing
 worker pool and output writer:
 
 ```sh
-jkq -F kafka.properties -t events -p 0-23 --consumers 3 --snapshot \
+jkq -F kafka.properties -t events -p 0-23 --consumers 3 \
   -f '%R%s' > records.bin
 ```
 
@@ -662,7 +665,7 @@ policy='(
 
 jkq -F kafka.properties -t events -p 0-31 \
   --count-per-partition 100000 \
-  --vars-file policy.json \
+  --vars @policy.json \
   --tombstone-if "$policy" \
   --stats-interval 10s \
   -f '%K\t%k%R%s' > sample.bin
@@ -684,8 +687,9 @@ used by the run.
 
 `--stats` writes a cumulative `jkq: stats total` report to stderr.
 `--stats-interval` also writes `jkq: stats window` reports containing only the
-activity since the previous report; it accepts positive integer durations such
-as `500ms`, `5s`, and `1m`. Supplying an interval implies the final cumulative
+activity since the previous report; it accepts positive integer durations with
+the same units as `s@-...` offsets: `ms`, `s`, `m`, `h`, or `d`, such as
+`500ms`, `5s`, or `1h`. Supplying an interval implies the final cumulative
 report. `-q, --quiet` suppresses non-error diagnostics but not explicitly
 requested statistics.
 

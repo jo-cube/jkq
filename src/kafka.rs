@@ -231,6 +231,14 @@ impl KafkaInput {
                 }
             })
             .collect::<Vec<_>>();
+        if config.end == Some(EndPosition::Snapshot)
+            && !config.quiet
+            && ranges.iter().all(|range| range.initially_done)
+        {
+            eprintln!(
+                "jkq: no records between the start and the end captured at startup; use --follow to wait for new records"
+            );
+        }
         if config.range_sharding {
             for range in &ranges {
                 let (low, high) =
@@ -336,7 +344,7 @@ impl KafkaInput {
                 error @ KafkaError::MessageConsumptionFatal(_) => {
                     Err(format!("fatal Kafka consumer error: {error}"))
                 }
-                error if self.error_policy == KafkaErrorPolicy::Continue => {
+                error if self.error_policy == KafkaErrorPolicy::Skip => {
                     if !self.quiet {
                         eprintln!("jkq: Kafka record error: {error}");
                     }
@@ -385,7 +393,7 @@ impl KafkaInput {
         ) {
             Ok(extracted) => extracted,
             Err(HeaderExtractError::InvalidUtf8(message))
-                if self.error_policy == KafkaErrorPolicy::Continue =>
+                if self.error_policy == KafkaErrorPolicy::Skip =>
             {
                 if !self.quiet {
                     eprintln!("jkq: Kafka record error: {message}");
@@ -1170,7 +1178,6 @@ mod tests {
             &cluster.bootstrap_servers(),
             "-t",
             "parallel-marks",
-            "--snapshot",
         ])
         .unwrap()
         .resolve()

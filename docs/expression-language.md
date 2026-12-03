@@ -26,37 +26,39 @@ A compilation failure is a command-line error and exits with status 2 before Kaf
 consumption. `--check` performs the same compilation and variable validation
 without creating a Kafka consumer.
 
-For each non-tombstone input record that needs JSON, `jkq` validates the
-payload and:
+The stages are fixed, independent of flag order or compiler proofs:
 
-1. evaluates `--drop-if` and `--drop-unless` expressions together in
-   command-line order, dropping the record at the first trigger;
-2. evaluates `--tombstone-if` and `--tombstone-unless` expressions together
-   in command-line order, tombstoning the record at the first trigger, or
-   dropping it when `--drop-tombstones` is set;
-3. evaluates `--project` for surviving records, when present;
-4. otherwise passes through the source payload, preserving its exact bytes
-   unless `--envelope-payload value` requests compact JSON serialization.
+1. `--meta-if` evaluates every record without input, including source tombstones.
+   Only `$meta` and `$vars` are bound; every gate must return true.
+2. Source tombstones are dropped by `--drop-tombstones` or emitted unchanged,
+   skipping stages 3–5.
+3. JSON is validated once when a payload stage, `-J --envelope-payload json`,
+   or `--validate-json` needs it. `--on-invalid-json` selects the failure policy
+   and never enables validation by itself.
+4. `--keep-if`/`--drop-if` run in command-line order, then `--tombstone-if`,
+   then `--tombstone-unless`; the first trigger wins.
+5. `--project` reshapes survivors, otherwise exact source bytes pass through
+   (JSON-payload envelopes compact them).
 
-Workers validate each payload once into a borrowed `jx::RawJson` and reuse it
-across expressions without constructing a JSON tree; see
-[expression execution](architecture.md#expression-execution).
+A `--meta-if` expression must have jx `InputDependency::Independent`; otherwise
+startup fails with exit 2 and a hint to move payload parts to `--keep-if`.
+The proof is conservative: uncertain closures or dynamic evaluation can be
+rejected even if they only read metadata in practice. Payload predicates,
+including metadata-only ones, never see source tombstones. Each successfully
+evaluated record produces one action; a sequence never expands into multiple
+output records. Workers reuse one borrowed `jx::RawJson` across payload stages;
+see [expression execution](architecture.md#expression-execution).
 
-By default, existing Kafka tombstones are dropped immediately when
-`--drop-tombstones` is set. Otherwise, predicates proven independent of the
-payload (for example `--keep-if '$meta.key = "user-42"'`) evaluate on source
-tombstones with absent input, while payload-dependent predicates and all
-projections are skipped so surviving tombstones remain tombstones. A single
-combined metadata+payload predicate depends on the payload and therefore skips
-source tombstones; split metadata and payload checks into separate flags to
-filter tombstones by metadata too. A successfully evaluated input record
-produces one action; a JSONata result sequence never expands into multiple jkq
-output records.
+Every expression's statically known `$meta` fields are checked at startup.
+An unknown field such as `$meta.kye` fails with exit 2, naming the option and
+field. Dynamic access (jx `BindingDemand::All`) skips this check.
+A payload predicate that reads only metadata warns that it never sees
+source tombstones and suggests `--meta-if`; `-q` silences the warning.
 
-## Source Metadata and Deferred JSON
+## Source Metadata
 
-`$meta` is an evaluation-local lexical binding. Bare paths, `$`, and `$$` keep
-referring to the payload. Each predicate and projection receives a fresh
+`$meta` is an evaluation-local lexical binding. In payload stages, bare paths,
+`$`, and `$$` refer to the payload; metadata gates have absent input. Each predicate and projection receives a fresh
 binding; local assignments, parameters, closures, and `$eval` follow normal
 JSONata lexical rules. `$vars` remains an immutable compile-time binding.
 
@@ -74,45 +76,23 @@ JSONata lexical rules. `$vars` remains an immutable compile-time binding.
 Keys and header values are UTF-8 strings with encoding `"utf8"` or padded
 base64 strings with encoding `"base64"`. A null byte value has JSON null value
 and encoding, and length `-1`; an empty value is `""`, `"utf8"`, and `0`.
-Missing fields produce JSONata `Undefined`. Offset string equality is exact;
+Missing nested fields produce JSONata `Undefined`. Offset string equality is exact;
 string ordering is lexicographic. Explicit `$number($meta.offset)` uses
 JSONata binary64 arithmetic and may lose precision above 2^53.
 
 ```sh
---defer-json --drop-if '$meta.partition = 2' \
+--meta-if '$meta.partition != 2' --keep-if 'status = "active"' \
   --project '{"offset": $meta.offset, "length": $meta.valueLength}'
 ```
 
-Without `--defer-json`, non-null payloads that need evaluation are validated
-before any expression, input-independent predicates evaluate on source
-tombstones, and payload-dependent predicates and projections skip source
-tombstones so survivors stay tombstones.
-`--defer-json` changes that contract explicitly:
+Metadata gates never validate payload JSON. Their errors follow
+`--on-eval-error`, including `tombstone`, even with `--drop-tombstones`.
+Surviving source tombstones keep absent payloads and skip all payload stages.
+For metadata-only output over arbitrary bytes, use `-f '%p:%o:%L\n'`.
+JSON null, empty bytes, and Kafka tombstones remain distinct.
 
-- Reached expressions proven independent of the original focus and root run
-  without input preparation, even over malformed JSON or arbitrary bytes.
-- The first reached expression that may need input prepares the complete
-  non-null payload once, shared across remaining expressions. Proof is
-  conservative: uncertain closures, dynamic evaluation, and unsupported cases
-  may require preparation even if they only use metadata in practice.
-  A mixed payload/metadata expression is prepared as a unit; short-circuiting
-  inside that expression does not defer preparation of its payload.
-- Predicate stages and command-line ordering do not change. Earlier drops or
-  tombstones skip all later preparation, expressions, and projection.
-- Source tombstones participate with **absent input**, not JSON `null`.
-  `$meta.isTombstone` is true; `$` and `$$` are missing. They can be projected
-  into ordinary output records. `--drop-tombstones` still drops them first.
-- Without projection, source bytes pass through exactly. A surviving tombstone
-  remains a tombstone. A JSON-value envelope prepares a surviving non-null
-  passthrough payload when it needs serialization; a projection is already JSON.
-
-In deferred mode, `--on-invalid-json` selects the policy for preparation that
-is actually reached; supplying it does not force early validation. An earlier
-metadata action or evaluation error can therefore precede an invalid-JSON
-error. Evaluation errors retain `--on-eval-error` behavior. JSON text `null`,
-empty bytes, absent input, and Kafka tombstones remain distinct. Deferred mode
-skips payload validation/acquisition and unnecessary serialization, but retains
-source copying, admission accounting, and ownership until completion.
+`--vars @path` must contain a strict JSON object. Invalid JSON and non-object
+errors name `--vars` and the path before consumption, including with `--check`.
 
 ## Action Predicates
 
@@ -120,8 +100,8 @@ All action predicates require exactly one JSONata Boolean result:
 
 | Option | Triggers on |
 |---|---|
-| `--drop-if`, `--drop-if-file`, `--tombstone-if`, `--tombstone-if-file` | Boolean `true` |
-| `--drop-unless`, `--drop-unless-file`, `--keep-if`, `--keep-if-file`, `--tombstone-unless`, `--tombstone-unless-file` | Boolean `false` |
+| `--drop-if`, `--tombstone-if` | Boolean `true` |
+| `--meta-if`, `--keep-if`, `--tombstone-unless` | Boolean `false` |
 
 Missing, null, numbers, strings, arrays, objects, functions, and regular
 expressions are evaluation errors governed by `--on-eval-error`; `unless` and
@@ -130,13 +110,10 @@ without rewriting through `$not`. Note that in JSONata `missing != "x"` returns
 `false`, so `--drop-if 'field != "x"'` keeps records missing `field`; prefer
 `--keep-if 'field = "x"'` or `--drop-if '$not(field = "x")'`.
 
-All options are repeatable. Mixed `if`/`unless`/`keep-if` and `-file`
-occurrences retain command-line order within their action stage and stop at the
-first trigger. The drop stage always precedes the tombstone stage, regardless of
-interleaving on the command line. A trigger skips remaining predicates and
-projection. `--drop-tombstones` also drops records selected by any tombstone
-option. Metadata access, deferred preparation, and source tombstone rules are
-identical across polarities.
+All options are repeatable and accept `@path` to read a UTF-8 expression.
+Keep/drop occurrences retain command-line order; tombstone-if occurrences run
+before tombstone-unless occurrences. Each stage stops at its first trigger and
+skips later stages. `--drop-tombstones` affects source tombstones only.
 
 ```sh
 --keep-if 'environment = "production"' \
@@ -144,10 +121,9 @@ identical across polarities.
   --tombstone-unless 'retained = true'
 ```
 
-Compile and evaluation diagnostics identify each option's occurrence number (and
-`line:column` for compile errors), for example `keep-if predicate #1` or
-`drop-unless predicate #2`. Existing `if` diagnostics retain `drop predicate #N`
-and `tombstone predicate #N` labels.
+Compile and evaluation diagnostics name the option, its file when the value
+was `@path`, and its occurrence number (plus `line:column` for compile errors),
+for example `--keep-if #1`, `--drop-if @rules.jsonata #2`, or `--project`.
 
 This strict embedding boundary applies only to the final action result. Native
 JSONata effective-Boolean rules still apply inside path filters, conditionals,
@@ -191,11 +167,10 @@ not a Kafka tombstone.
 --vars '{"tenant":"acme","cutoff":1000}'
 ```
 
-`--vars-file` reads the same object from a UTF-8 file and is mutually exclusive
-with `--vars`:
+`--vars @path` reads the same object from a UTF-8 file:
 
 ```sh
---vars-file variables.json
+--vars @variables.json
 ```
 
 File errors, invalid JSON, and non-object roots fail during startup and

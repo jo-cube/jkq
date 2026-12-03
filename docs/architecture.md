@@ -3,7 +3,7 @@
 `jkq` is a threaded Kafka JSON-processing pipeline around directly assigned
 librdkafka consumers. The design keeps Kafka ownership, record actions,
 ordering, and shutdown visible while isolating expression runtime values
-inside an automatic evaluator pool.
+inside an evaluator pool sized by `--threads` (default `auto`).
 
 ```text
 CLI and Kafka properties
@@ -51,7 +51,7 @@ native safe Rust formatters in `src/output.rs`.
 Before polling, `jkq`:
 
 1. parses and validates the CLI and librdkafka properties;
-2. reads an optional `--vars-file`, compiles every expression, and
+2. reads `@path` values from files, compiles every expression, and
    validates the strict JSON `$vars` object;
 3. stores immutable compiled `jx::Expression` values with shared compile-time
    `$vars` bindings in the transform plan;
@@ -154,8 +154,8 @@ compile options shares its storage across expressions; workers require no
 per-record binding setup.
 
 Before workers start, one `jx::InputPlan` borrows the compiled expressions
-in drop, tombstone, then projection order. Workers share this immutable plan and
-keep one reusable `jx::execution::Workspace` per worker thread to avoid
+in metadata-gate, drop, tombstone, then projection order. Workers share this
+immutable plan and keep one reusable `jx::execution::Workspace` per worker thread to avoid
 per-record demand-span allocations.
 Each required payload is prepared once: jx validates the complete input and
 captures query-sized input demands during that traversal. Predicates and
@@ -166,8 +166,8 @@ mutable parsing copy, worker AST compilation, input tree, or jkq acquisition
 cache or fallback evaluator. jx owns acquisition and expression semantics.
 
 Each compiled predicate retains its trigger Boolean and diagnostic origin.
-Clap value positions merge mixed `if`/`unless` occurrences in command-line
-order within each stage; the drop stage precedes the tombstone stage. One
+Clap value positions merge keep/drop occurrences in command-line order.
+Metadata gates precede payload stages; tombstone-if precedes tombstone-unless. One
 evaluation path requires exactly one Boolean and compares it with the trigger,
 without rewriting the expression. Drop and tombstone actions short-circuit
 later expressions. Projection consumes
@@ -193,15 +193,15 @@ bytes unchanged; drops and failures retain unused source storage until release.
 See [expression-language.md](expression-language.md) for native jx serialization
 and missing-value behavior.
 
-By default, `--drop-tombstones` drops source tombstones before any expression.
-Otherwise, input-independent predicates evaluate on source tombstones with
-absent input, while payload-dependent predicates and all projections are skipped
-so surviving tombstones remain tombstones. Records selected by `--tombstone-if`
-or `--tombstone-unless` follow `--drop-tombstones` before projection. An
-identity transform also bypasses parsing unless `--on-invalid-json` was supplied
-explicitly or a JSON-value envelope was requested.
+Metadata gates evaluate with absent input before source tombstone handling or
+JSON validation. Source tombstones are dropped by `--drop-tombstones` or
+emitted unchanged, skipping all payload stages. Generated tombstones follow
+the chosen predicate or error policy. After gates and source tombstone handling,
+payload stages, JSON-payload envelopes, or `--validate-json` require one payload validation. Error policies
+choose an action on failure and never enable validation. Other plans bypass
+payload parsing.
 
-### Metadata and Deferred Preparation
+### Metadata Gates and Payload Preparation
 
 Worker scheduling depends on evaluation/output requirements, not on JSON
 preparation. Every worker plan retains the same ordered completion path,
@@ -214,7 +214,10 @@ binding only for expressions that might access it, keeping payload-only
 expressions free of lexical scope setup. After compilation, jx's general
 `Expression::binding_demand("meta")` eliminates false positives (strings or
 comments) and reports either the exact top-level `$meta` fields accessed or
-`All` when `$meta` escapes. Transform metadata requirements combine only the
+`All` when `$meta` escapes. Startup checks exact field names against the
+metadata field map; `All` skips this check. Independent payload predicates
+that demand metadata produce one warning each unless `-q` is set.
+Transform metadata requirements combine only the
 demanded Kafka fields (`key`, `headers`, `timestamp`) with formatter
 requirements before copying source metadata into owned records.
 
@@ -226,16 +229,14 @@ source-byte admission, and discarded when its capacity exceeds the existing
 16 KiB/source-budget recycling threshold. Unused metadata after short-circuiting
 is never encoded.
 
-Default eager validation for non-tombstone records is unchanged, while
-input-independent predicates evaluate on source tombstones automatically. With
-`--defer-json`, jx's conservative `InputDependency::Independent` proof also
-permits absent-input evaluation before payload validation and allows source
-tombstones to run payload-dependent predicates and `--project`. Surviving
-JSON-value passthrough prepares at serialization. A prepared projection without
-runtime bindings retains `PreparedInput::write_json`; bound or absent-input
-evaluations use `Evaluation::write_json`, which shares jx's complete-result
-serializer, rollback, and evaluation-error precedence. There is one worker
-action flow and no poller-side filtering or payload-copy omission.
+Metadata gates require jx's conservative `InputDependency::Independent` proof
+at startup. This check never changes a payload predicate's scope: payload
+stages always skip source tombstones. Gates use fresh absent-input evaluation
+bindings and the same strict Boolean/error-policy path as payload predicates.
+All payload stages start after validation, including input-independent
+payload expressions. Prepared projections retain
+`PreparedInput::write_json` and its complete-result serialization. There is one
+worker action flow and no poller-side filtering or payload-copy omission.
 
 ## Ordering and Output
 
@@ -264,7 +265,7 @@ pipeline termination. Under `-u`/`--unbuffered`, stdout remains wrapped in its
 buffer and flushes once per emitted record.
 Optional ISO 8601 envelope timestamps are converted only by the writer, with
 range checks before streaming the envelope; source metadata remains numeric.
-For a JSON-value envelope, the writer inserts compact JSON bytes produced by
+For a JSON-payload envelope, the writer inserts compact JSON bytes produced by
 the worker or projection and labels them with `payloadEncoding: "json"`.
 
 Statistics are disabled by default. Disabled counter updates return before any
@@ -289,7 +290,7 @@ covers owned bytes copied from the source record:
 - header names, header values, and their owned vector slots, when required.
 
 The charge intentionally excludes the worker-local output buffer, evaluation
-intermediates, projected output, the writer-local payload-format buffer, and compact pass output for a JSON-value envelope. It
+intermediates, projected output, the writer-local payload-format buffer, and compact pass output for a JSON-payload envelope. It
 also excludes librdkafka's native fetch queue, which follows librdkafka's
 prefetch configuration. Batch extraction retains at most 31 additional native
 messages per poller outside admission; their record sizes and shared native
@@ -321,7 +322,8 @@ remain, preventing deadlock while preserving the runs-alone behavior.
 
 ## Termination and Failure
 
-Fixed ranges use exclusive end offsets. Snapshot boundaries are captured once
+Fixed ranges use exclusive end offsets. Without `-e`, `--follow`, or an
+explicit end, every range ends at a snapshot boundary captured once at startup
 and never extended. Completion means that the poller has stopped admitting the
 range and every admitted partition sequence has crossed its frontier.
 
@@ -364,13 +366,11 @@ not finished or a poller, worker, or stdout cannot progress.
 - Every successfully transformed non-tombstone input resolves to exactly one
   action.
 - One input never expands into multiple output records.
-- By default, `--drop-tombstones` drops source tombstones first; otherwise
-  input-independent predicates evaluate on source tombstones with absent input,
-  while payload-dependent predicates and all projections skip source tombstones
-  so survivors remain tombstones. `--defer-json` permits full absent-input
-  evaluation including projection of source tombstones.
+- Metadata gates see every source record without parsing JSON; source
+  tombstones are then dropped by `--drop-tombstones` or emitted unchanged,
+  skipping validation, payload predicates, and projection.
 - Pass-through preserves exact source payload bytes unless the user explicitly
-  requests a JSON-value envelope or payload format.
+  requests a JSON-payload envelope or payload format.
 - Payload formatting applies only to emitted non-tombstone actions and does not
   change their action name.
 - Ordering is per partition, never global.
@@ -379,7 +379,7 @@ not finished or a poller, worker, or stdout cannot progress.
 - Tombstones, empty payloads, and JSON `null` remain distinct.
 - Channels, admitted record counts, per-partition records, and owned source
   bytes are bounded; JSONata intermediates, projected output, payload-formatted
-  output, and compact JSON-value envelope output are not covered by the byte
+  output, and compact JSON-payload envelope output are not covered by the byte
   budget.
 - stdout is record data; diagnostics and statistics use stderr.
 - Errors follow explicit policy and are never silently successful.

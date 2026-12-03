@@ -14,6 +14,14 @@ fn main() {
             std::process::exit(2);
         }
         Ok(config) => {
+            if !config.quiet {
+                for predicate in config.transform.metadata_only_payload_predicates() {
+                    eprintln!(
+                        "jkq: warning: {}: this predicate never sees tombstones; use --meta-if",
+                        predicate.origin
+                    );
+                }
+            }
             if config.check {
                 if let Err(error) = kafka::validate_config(&config) {
                     eprintln!("jkq: {error}");

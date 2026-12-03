@@ -183,15 +183,7 @@ mod tests {
             })),
         );
         fixture.produce(1, None, None, 101, None);
-        let config = fixture.config(&[
-            "-p",
-            "0",
-            "-p",
-            "1",
-            "--snapshot",
-            "-f",
-            "%p:%o:%K:%k:%L:%S:%s:%h\n",
-        ]);
+        let config = fixture.config(&["-p", "0", "-p", "1", "-f", "%p:%o:%K:%k:%L:%S:%s:%h\n"]);
         let input = KafkaInput::prepare(&config).unwrap().pop().unwrap();
         fixture.produce(0, Some(br#"{"value":1}"#), None, 102, None);
 
@@ -211,7 +203,7 @@ mod tests {
     }
 
     #[test]
-    fn deferred_metadata_captures_native_fields_without_json_payloads() {
+    fn metadata_gate_captures_native_fields_without_json_payloads() {
         let fixture = Fixture::new("deferred-metadata", 1);
         let headers = OwnedHeaders::new()
             .insert(KafkaHeader::<&[u8]> {
@@ -229,20 +221,14 @@ mod tests {
         fixture.produce(0, Some(b"not JSON"), Some(b"\xff"), 100, Some(headers));
         fixture.produce(0, Some(b""), Some(b""), 101, None);
         fixture.produce(0, None, None, 102, None);
-        let config = fixture.config(&["--snapshot", "--defer-json", "--project",
-            "{'offset':$meta.offset,'key':$meta.key,'headers':$meta.headers,'length':$meta.valueLength,'tombstone':$meta.isTombstone,'timestamp':$meta.timestamp,'timestampType':$meta.timestampType}"]);
+        let config = fixture.config(&["--meta-if",
+            "($meta.offset = '0' and $meta.key = '/w==' and $meta.keyEncoding = 'base64' and $meta.keyLength = 1 and $meta.headers[0].valueLength = -1 and $meta.headers[1].value = '' and $meta.headers[2].value = '/w==' and $meta.headers[2].valueEncoding = 'base64' and $meta.valueLength = 8 and $meta.timestamp = 100 and $meta.timestampType = 'createTime') or ($meta.offset = '1' and $meta.key = '' and $count($meta.headers) = 0 and $meta.valueLength = 0) or ($meta.offset = '2' and $meta.isTombstone and $meta.valueLength = -1 and $meta.timestamp = 102)",
+            "-f", "%o:%L:%s\\n"]);
         let inputs = KafkaInput::prepare(&config).unwrap();
         let mut output = Vec::new();
         let mut signals = SignalControl::install().unwrap();
         consume(&config, inputs, &mut output, &mut signals).unwrap();
-        assert_eq!(
-            String::from_utf8(output).unwrap(),
-            concat!(
-                "{\"offset\":\"0\",\"key\":\"/w==\",\"headers\":[{\"name\":\"x\",\"value\":null,\"valueEncoding\":null,\"valueLength\":-1},{\"name\":\"x\",\"value\":\"\",\"valueEncoding\":\"utf8\",\"valueLength\":0},{\"name\":\"x\",\"value\":\"/w==\",\"valueEncoding\":\"base64\",\"valueLength\":1}],\"length\":8,\"tombstone\":false,\"timestamp\":100,\"timestampType\":\"createTime\"}\n",
-                "{\"offset\":\"1\",\"key\":\"\",\"headers\":[],\"length\":0,\"tombstone\":false,\"timestamp\":101,\"timestampType\":\"createTime\"}\n",
-                "{\"offset\":\"2\",\"key\":null,\"headers\":[],\"length\":-1,\"tombstone\":true,\"timestamp\":102,\"timestampType\":\"createTime\"}\n"
-            )
-        );
+        assert_eq!(output, b"0:8:not JSON\n1:0:\n2:-1:\n");
     }
 
     #[test]
@@ -257,7 +243,7 @@ mod tests {
         }
         fixture.produce(0, Some(b"{}"), None, 0, Some(headers));
         for (format, count) in [("%s", 0), ("%h", 128)] {
-            let config = fixture.config(&["-p", "0", "--snapshot", "-f", format]);
+            let config = fixture.config(&["-p", "0", "-f", format]);
             let mut input = KafkaInput::prepare(&config).unwrap().pop().unwrap();
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             loop {
@@ -279,7 +265,7 @@ mod tests {
         let fixture = Fixture::new("all-partitions", 2);
         fixture.produce(0, Some(b"zero"), None, 0, None);
         fixture.produce(1, Some(b"one"), None, 0, None);
-        let config = fixture.config(&["--snapshot", "-f", "%p:%s\n"]);
+        let config = fixture.config(&["-f", "%p:%s\n"]);
 
         let mut output = Vec::new();
         run_with_writer(&config, &mut output).unwrap();
@@ -311,9 +297,8 @@ mod tests {
             "1",
             "--max-inflight-per-partition",
             "1",
-            "--snapshot",
             "--on-kafka-error",
-            "continue",
+            "skip",
             "-q",
             "-f",
             "%p:%s\\n",
@@ -352,7 +337,7 @@ mod tests {
             "-c",
             "3",
             "--on-kafka-error",
-            "continue",
+            "skip",
             "-q",
             "-f",
             "%p\\n",
@@ -384,7 +369,7 @@ mod tests {
             .unwrap();
         producer.flush(Duration::from_secs(5)).unwrap();
 
-        let config = fixture.config(&["-p", "0", "--snapshot"]);
+        let config = fixture.config(&["-p", "0"]);
         let input = KafkaInput::prepare(&config).unwrap().pop().unwrap();
         let mut output = Vec::new();
         let mut signals = SignalControl::install().unwrap();
@@ -405,15 +390,12 @@ mod tests {
                 b"1\n2\n".as_slice(),
             ),
             (
-                vec!["-p", "0", "-o", "-2", "--snapshot", "-f", "%o\n"],
+                vec!["-p", "0", "-o", "-2", "-f", "%o\n"],
                 b"2\n3\n".as_slice(),
             ),
+            (vec!["-p", "0", "-o", "end", "-f", "%o\n"], b"".as_slice()),
             (
-                vec!["-p", "0", "-o", "end", "--snapshot", "-f", "%o\n"],
-                b"".as_slice(),
-            ),
-            (
-                vec!["-p", "0", "-o", "s@9999", "--snapshot", "-f", "%o\n"],
+                vec!["-p", "0", "-o", "s@9999", "-f", "%o\n"],
                 b"".as_slice(),
             ),
             (
@@ -429,10 +411,18 @@ mod tests {
     }
 
     #[test]
-    fn out_of_range_offsets_fail_even_when_record_errors_continue() {
+    fn out_of_range_offsets_fail_even_when_record_errors_are_skipped() {
         let fixture = Fixture::new("out-of-range-offset", 1);
         fixture.produce(0, Some(b"0"), None, 0, None);
-        let config = fixture.config(&["-p", "0", "-o", "100", "--on-kafka-error", "continue"]);
+        let config = fixture.config(&[
+            "-p",
+            "0",
+            "-o",
+            "100",
+            "--follow",
+            "--on-kafka-error",
+            "skip",
+        ]);
         let mut input = KafkaInput::prepare(&config).unwrap().pop().unwrap();
 
         let error = (0..20)
@@ -527,7 +517,6 @@ mod tests {
         let config = fixture.config(&[
             "-p",
             "0",
-            "--snapshot",
             "--max-inflight-records",
             "2",
             "--max-inflight-per-partition",
@@ -570,7 +559,7 @@ mod tests {
         }
         for processing in [
             vec![],
-            vec!["--on-invalid-json", "pass"],
+            vec!["--validate-json", "--on-invalid-json", "pass"],
             vec!["--project", "id", "--on-invalid-json", "pass"],
         ] {
             let base = [
@@ -626,7 +615,6 @@ mod tests {
             fixture.produce(0, Some(offset.to_string().as_bytes()), None, offset, None);
         }
         let config = fixture.config(&[
-            "--snapshot",
             "--range-sharding",
             "--unordered",
             "--consumers",
@@ -648,7 +636,6 @@ mod tests {
         offsets.sort_unstable();
         assert_eq!(offsets, (0..9).collect::<Vec<_>>());
         let counted = fixture.config(&[
-            "--snapshot",
             "--range-sharding",
             "--unordered",
             "--consumers",
@@ -678,11 +665,11 @@ mod tests {
             fixture.produce(0, Some(payload), None, 0, None);
         }
         let config = fixture.config(&[
-            "--snapshot",
             "--range-sharding",
             "--unordered",
             "--consumers",
             "4",
+            "--validate-json",
             "--on-invalid-json",
             "fail",
             "--max-inflight-records",
@@ -701,13 +688,7 @@ mod tests {
     #[test]
     fn range_sharding_handles_empty_snapshots_and_rejects_future_boundaries() {
         let fixture = Fixture::new("empty-shards", 1);
-        let empty = fixture.config(&[
-            "--snapshot",
-            "--range-sharding",
-            "--unordered",
-            "--consumers",
-            "8",
-        ]);
+        let empty = fixture.config(&["--range-sharding", "--unordered", "--consumers", "8"]);
         let mut output = Vec::new();
         run_with_writer(&empty, &mut output).unwrap();
         assert!(output.is_empty());
@@ -734,7 +715,6 @@ mod tests {
         let config = fixture.config(&[
             "-p",
             "0",
-            "--snapshot",
             "--max-inflight-bytes",
             "2",
             "--project",

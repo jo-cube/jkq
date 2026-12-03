@@ -1,5 +1,5 @@
 use super::*;
-use crate::transform::{PredicateSource, build_plan};
+use crate::transform::{ExpressionSource, PredicateSource, build_plan};
 use clap::Parser;
 
 const FAIL: ErrorPolicies = ErrorPolicies {
@@ -15,14 +15,27 @@ pub(super) fn plan(
     validate: bool,
 ) -> TransformPlan {
     build_plan(
+        &[],
         &if_predicates(drops, "drop predicate"),
         &if_predicates(tombstones, "tombstone predicate"),
         false,
-        projection,
-        variables,
+        projection.map(project).as_ref(),
+        variables
+            .map(|source| ExpressionSource {
+                source: source.to_owned(),
+                origin: "--vars".to_owned(),
+            })
+            .as_ref(),
         validate,
     )
     .unwrap()
+}
+
+pub(super) fn project(source: &str) -> ExpressionSource {
+    ExpressionSource {
+        source: source.to_owned(),
+        origin: "--project".to_owned(),
+    }
 }
 
 fn if_predicates(sources: &[&str], category: &str) -> Vec<PredicateSource> {
@@ -129,55 +142,142 @@ fn repeated_predicates_short_circuit_in_command_line_order() {
 }
 
 #[test]
-fn mixed_if_unless_predicates_preserve_order_and_short_circuit() {
-    for (if_flag, unless_flag, action) in [
-        ("--drop-if", "--drop-unless", Action::Drop),
-        ("--tombstone-if", "--tombstone-unless", Action::Tombstone),
+fn selection_stages_have_fixed_order_and_short_circuit() {
+    // Every stage wins over later stages, regardless of argv order.
+    for arguments in [
+        vec![
+            "--project",
+            "$error('projection')",
+            "--drop-if",
+            "$error('payload')",
+            "--meta-if",
+            "false",
+        ],
+        vec![
+            "--meta-if",
+            "false",
+            "--drop-if",
+            "$error('payload')",
+            "--project",
+            "$error('projection')",
+        ],
     ] {
-        for (first, value, later) in [
-            (if_flag, "true", unless_flag),
-            (unless_flag, "false", if_flag),
-        ] {
-            let transform = cli_plan(&[
-                first,
-                value,
-                later,
-                "$error('unreachable')",
-                "--project",
-                "$error('unreachable')",
-            ]);
-            assert_eq!(run(&transform, Some(b"{}")).unwrap(), action);
-            let reversed = cli_plan(&[later, "$error('first')", first, value]);
-            assert!(
-                matches!(run(&reversed, Some(b"{}")), Err(TransformError::Evaluation {message,..}) if message.contains("first"))
-            );
+        let transform = cli_plan(&arguments);
+        for input in [None, Some(b"bad".as_slice()), Some(b"{}".as_slice())] {
+            assert_eq!(run(&transform, input).unwrap(), Action::Drop);
         }
-        let repeated = cli_plan(&[
-            unless_flag,
-            "true",
-            if_flag,
-            "false",
-            unless_flag,
-            "false",
-            unless_flag,
-            "$error('unreachable')",
-        ]);
-        assert_eq!(run(&repeated, Some(b"{}")).unwrap(), action);
     }
-    let stages = cli_plan(&[
-        "--tombstone-unless",
-        "$error('tombstone stage')",
-        "--drop-unless",
+    for arguments in [
+        vec![
+            "--tombstone-unless",
+            "$error('unless')",
+            "--tombstone-if",
+            "true",
+        ],
+        vec![
+            "--tombstone-if",
+            "true",
+            "--tombstone-unless",
+            "$error('unless')",
+        ],
+    ] {
+        assert_eq!(
+            run(&cli_plan(&arguments), Some(b"{}")).unwrap(),
+            Action::Tombstone
+        );
+    }
+    for arguments in [
+        vec![
+            "--tombstone-if",
+            "$error('tombstone')",
+            "--keep-if",
+            "false",
+        ],
+        vec![
+            "--keep-if",
+            "false",
+            "--tombstone-if",
+            "$error('tombstone')",
+        ],
+    ] {
+        assert_eq!(
+            run(&cli_plan(&arguments), Some(b"{}")).unwrap(),
+            Action::Drop
+        );
+    }
+    let ordered = cli_plan(&["--keep-if", "false", "--drop-if", "$error('later')"]);
+    assert_eq!(run(&ordered, Some(b"{}")).unwrap(), Action::Drop);
+    let reversed = cli_plan(&["--drop-if", "$error('first')", "--keep-if", "false"]);
+    assert!(
+        matches!(run(&reversed, Some(b"{}")), Err(TransformError::Evaluation {message,..}) if message.contains("first"))
+    );
+    let validate = cli_plan(&["--meta-if", "true", "--drop-if", "true"]);
+    assert!(matches!(
+        run(&validate, Some(b"bad")),
+        Err(TransformError::InvalidJson(_))
+    ));
+    let project = cli_plan(&[
+        "--meta-if",
+        "true",
+        "--keep-if",
+        "true",
+        "--tombstone-if",
         "false",
+        "--tombstone-unless",
+        "true",
+        "--project",
+        "id",
     ]);
-    assert_eq!(run(&stages, Some(b"{}")).unwrap(), Action::Drop);
+    assert_eq!(
+        run(&project, Some(br#"{"id":7}"#)).unwrap(),
+        Action::Project(b"7".to_vec())
+    );
+    assert_eq!(run(&project, None).unwrap(), Action::Tombstone);
+}
+
+#[test]
+fn metadata_gates_are_strict_and_use_evaluation_policy_before_tombstone_drop() {
+    for expression in ["null", "0", "[true]", "$error('gate')"] {
+        let transform = cli_plan(&["--meta-if", expression, "--drop-tombstones"]);
+        for input in [None, Some(b"bad".as_slice())] {
+            assert!(
+                matches!(run(&transform, input), Err(TransformError::Evaluation {category,..}) if category == "--meta-if #1")
+            );
+            for (policy, expected) in [
+                (EvaluationPolicy::Drop, Action::Drop),
+                (EvaluationPolicy::Tombstone, Action::Tombstone),
+            ] {
+                assert_eq!(
+                    execute(
+                        &transform,
+                        input.map(<[u8]>::to_vec),
+                        ErrorPolicies {
+                            evaluation: policy,
+                            ..FAIL
+                        }
+                    )
+                    .unwrap(),
+                    expected
+                );
+            }
+        }
+    }
+    let gates = cli_plan(&[
+        "--meta-if",
+        "true",
+        "--meta-if",
+        "false",
+        "--meta-if",
+        "$error('later')",
+    ]);
+    assert_eq!(run(&gates, None).unwrap(), Action::Drop);
 }
 
 #[test]
 fn predicate_polarity_uses_only_the_specified_boolean() {
     for (flag, trigger, action) in [
         ("--drop-if", true, Action::Drop),
-        ("--drop-unless", false, Action::Drop),
+        ("--keep-if", false, Action::Drop),
         ("--tombstone-if", true, Action::Tombstone),
         ("--tombstone-unless", false, Action::Tombstone),
     ] {
@@ -196,78 +296,70 @@ fn predicate_polarity_uses_only_the_specified_boolean() {
 }
 
 #[test]
-fn unless_predicates_preserve_metadata_preparation_and_tombstone_rules() {
-    for (flag, action) in [
-        ("--drop-unless", Action::Drop),
-        ("--tombstone-unless", Action::Tombstone),
+fn validation_is_explicit_and_follows_metadata_and_source_tombstone_stages() {
+    let raw = b" \xff ";
+    for arguments in [
+        vec!["--on-invalid-json", "drop"],
+        vec!["--meta-if", "true", "--on-invalid-json", "drop"],
     ] {
-        let eager = cli_plan(&[flag, "$meta.partition = 1"]);
+        assert_eq!(
+            run(&cli_plan(&arguments), Some(raw)).unwrap(),
+            Action::PassThrough(PassPayload::Exact(raw.to_vec()))
+        );
+    }
+    let validate = cli_plan(&["--validate-json", "--on-invalid-json", "drop"]);
+    assert_eq!(
+        execute(
+            &validate,
+            Some(raw.to_vec()),
+            ErrorPolicies {
+                invalid_json: InvalidJsonPolicy::Drop,
+                ..FAIL
+            }
+        )
+        .unwrap(),
+        Action::Drop
+    );
+    assert_eq!(run(&validate, None).unwrap(), Action::Tombstone);
+    let early = cli_plan(&["--validate-json", "--meta-if", "false"]);
+    assert_eq!(run(&early, Some(raw)).unwrap(), Action::Drop);
+    assert_eq!(run(&early, None).unwrap(), Action::Drop);
+    for flag in [
+        "--keep-if",
+        "--drop-if",
+        "--tombstone-if",
+        "--tombstone-unless",
+        "--project",
+    ] {
+        let transform = cli_plan(&[flag, "$error('payload error')"]);
         assert!(matches!(
-            run(&eager, Some(b"\xff")),
+            run(&transform, Some(raw)),
             Err(TransformError::InvalidJson(_))
         ));
-        let deferred = cli_plan(&["--defer-json", flag, "$meta.partition = 1"]);
-        assert_eq!(run(&deferred, Some(b"\xff")).unwrap(), action);
-        let nontrigger = cli_plan(&["--defer-json", flag, "$meta.partition = 0"]);
-        assert_eq!(
-            run(&nontrigger, Some(b"\xff")).unwrap(),
-            Action::PassThrough(PassPayload::Exact(vec![0xff]))
-        );
-        let tombstone = cli_plan(&[
-            "--defer-json",
-            flag,
-            "$meta.isTombstone",
-            "--project",
-            "$meta.valueLength",
-        ]);
-        assert_eq!(
-            run(&tombstone, None).unwrap(),
-            Action::Project(b"-1".to_vec())
-        );
-        assert_eq!(run(&tombstone, Some(b"null")).unwrap(), action);
-        let dropped = cli_plan(&[
-            "--defer-json",
-            "--drop-tombstones",
-            flag,
-            "$error('unreachable')",
-        ]);
-        assert_eq!(run(&dropped, None).unwrap(), Action::Drop);
+        assert_eq!(run(&transform, None).unwrap(), Action::Tombstone);
     }
-    let dropped = cli_plan(&[
-        "--tombstone-unless",
-        "false",
-        "--drop-tombstones",
-        "--project",
-        "$error('unreachable')",
-    ]);
-    assert_eq!(run(&dropped, Some(b"{}")).unwrap(), Action::Drop);
-    let staged = cli_plan(&[
-        "--defer-json",
-        "--tombstone-unless",
-        "$meta.partition = 1",
-        "--drop-if",
-        "id = 2",
-    ]);
+    let envelope = cli_plan(&["--drop-if", "true", "-J", "--envelope-payload", "json"]);
     assert!(matches!(
-        run(&staged, Some(b"\xff")),
+        run(&envelope, Some(raw)),
         Err(TransformError::InvalidJson(_))
     ));
+    let source = br#" { "x": 1 } "#;
+    assert_eq!(
+        run(&validate, Some(source)).unwrap(),
+        Action::PassThrough(PassPayload::Exact(source.to_vec()))
+    );
 }
 
 #[test]
 fn mixed_predicate_errors_identify_the_option_occurrence() {
     for (arguments, category) in [
         (
-            vec![
-                "--drop-unless=true",
-                "--drop-if=false",
-                "--drop-unless=missing",
-            ],
-            "drop-unless predicate #2",
+            vec!["--keep-if=true", "--drop-if=false", "--keep-if=missing"],
+            "--keep-if #2",
         ),
         (
-            vec!["--drop-if=false", "--drop-unless=true", "--drop-if=missing"],
-            "drop predicate #2",
+            vec!["--drop-if=false", "--keep-if=true", "--drop-if=missing"],
+            "--drop-if #2",
         ),
         (
             vec![
@@ -275,7 +367,7 @@ fn mixed_predicate_errors_identify_the_option_occurrence() {
                 "--tombstone-if=false",
                 "--tombstone-unless=missing",
             ],
-            "tombstone-unless predicate #2",
+            "--tombstone-unless #2",
         ),
     ] {
         let transform = cli_plan(&arguments);
@@ -303,7 +395,7 @@ fn action_predicates_require_boolean_results() {
     ] {
         for flag in [
             "--drop-if",
-            "--drop-unless",
+            "--keep-if",
             "--tombstone-if",
             "--tombstone-unless",
         ] {
@@ -321,14 +413,13 @@ fn action_predicates_require_boolean_results() {
 fn source_tombstones_bypass_payload_predicates_and_projection() {
     for flag in [
         "--drop-if",
-        "--drop-unless",
         "--keep-if",
         "--tombstone-if",
         "--tombstone-unless",
     ] {
         let transform = cli_plan(&[
             flag,
-            "id = 1 ? $error('must not run') : false",
+            "$error('must not run')",
             "--project",
             "$error('must not run')",
         ]);
@@ -340,9 +431,10 @@ fn source_tombstones_bypass_payload_predicates_and_projection() {
 fn drop_tombstones_applies_before_projection() {
     let transform = build_plan(
         &[],
+        &[],
         &if_predicates(&["deleted"], "tombstone predicate"),
         true,
-        Some("id"),
+        Some(&project("id")),
         None,
         false,
     )
@@ -351,7 +443,7 @@ fn drop_tombstones_applies_before_projection() {
     assert_eq!(run(&transform, None).unwrap(), Action::Drop);
     assert_eq!(
         run(&transform, Some(br#"{"deleted":true,"id":1}"#)).unwrap(),
-        Action::Drop
+        Action::Tombstone
     );
     assert_eq!(
         run(&transform, Some(br#"{"deleted":false,"id":1}"#)).unwrap(),
@@ -359,6 +451,7 @@ fn drop_tombstones_applies_before_projection() {
     );
 
     let transform = build_plan(
+        &[],
         &[],
         &if_predicates(&["deleted"], "tombstone predicate"),
         true,
@@ -369,7 +462,7 @@ fn drop_tombstones_applies_before_projection() {
     .unwrap();
     assert_eq!(
         run(&transform, Some(br#"{"deleted":true}"#)).unwrap(),
-        Action::Drop
+        Action::Tombstone
     );
 }
 
@@ -408,8 +501,7 @@ fn evaluation_errors_and_undefined_follow_policy() {
         .into_iter()
         .map(|projection| plan(&[], &[], Some(projection), None, false))
         .collect();
-    transforms
-        .extend(["--drop-unless", "--tombstone-unless"].map(|flag| cli_plan(&[flag, "missing"])));
+    transforms.extend(["--keep-if", "--tombstone-unless"].map(|flag| cli_plan(&[flag, "missing"])));
     for transform in transforms {
         for (policy, expected) in [
             (EvaluationPolicy::Drop, Action::Drop),
@@ -447,7 +539,7 @@ fn evaluation_errors_identify_the_expression_category() {
             None,
             "tombstone predicate #1",
         ),
-        (vec![], vec![], Some("$error(\"failure\")"), "projection"),
+        (vec![], vec![], Some("$error(\"failure\")"), "--project"),
     ] {
         let transform = plan(&drops, &tombstones, projection, None, false);
         assert!(
@@ -706,7 +798,7 @@ fn late_projection_failures_never_publish_partial_results() {
             match policy {
                 EvaluationPolicy::Fail => {
                     let error = result.unwrap_err().to_string();
-                    assert!(error.starts_with("projection evaluation error"), "{error}");
+                    assert!(error.starts_with("--project evaluation error"), "{error}");
                     assert!(error.contains(error_detail), "{error}");
                 }
                 EvaluationPolicy::Drop | EvaluationPolicy::Tombstone => {
@@ -860,7 +952,7 @@ fn scalar_predicates_use_native_paths_comparisons_and_boolean_rules() {
 fn validation_precedes_short_circuit_actions_and_user_errors() {
     for (flag, trigger) in [
         ("--drop-if", "true"),
-        ("--drop-unless", "false"),
+        ("--keep-if", "false"),
         ("--tombstone-if", "true"),
         ("--tombstone-unless", "false"),
     ] {
@@ -945,10 +1037,10 @@ fn predicates_require_one_complete_boolean_result() {
         r#"items.(flag ? false : $error("late predicate"))"#,
     ] {
         for (flag, category) in [
-            ("--drop-if", "drop predicate"),
-            ("--drop-unless", "drop-unless predicate"),
-            ("--tombstone-if", "tombstone predicate"),
-            ("--tombstone-unless", "tombstone-unless predicate"),
+            ("--drop-if", "--drop-if"),
+            ("--keep-if", "--keep-if"),
+            ("--tombstone-if", "--tombstone-if"),
+            ("--tombstone-unless", "--tombstone-unless"),
         ] {
             let transform = cli_plan(&[flag, expression]);
             let error = run(
@@ -1050,7 +1142,7 @@ fn shared_expression_indices_preserve_action_error_categories() {
             vec!["id = 0", "id = 1"],
             vec!["id = 2", "id = 3"],
             Some("$number(id)"),
-            "projection",
+            "--project",
         ),
     ] {
         let transform = plan(&drops, &tombstones, projection, None, false);
@@ -1226,5 +1318,49 @@ fn correlated_callbacks_and_invariant_code_preserve_worker_actions() {
             Action::Drop
         );
         assert_eq!(run(&transform, None).unwrap(), Action::Tombstone);
+    }
+}
+
+#[test]
+fn at_path_values_evaluate_exactly_like_inline_values() {
+    let dir = std::env::temp_dir().join(format!("jkq-at-path-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sources = [
+        ("--vars", r#"{"tenant":"acme","cutoff":10}"#),
+        ("--keep-if", "tenant = $vars.tenant"),
+        ("--drop-if", "status = \"void\""),
+        ("--tombstone-if", "deleted = true"),
+        ("--tombstone-unless", "amount >= 0"),
+        (
+            "--project",
+            r#"{"id": id, "large": amount >= $vars.cutoff}"#,
+        ),
+    ];
+    let mut inline = Vec::new();
+    let mut files = Vec::new();
+    for (index, (flag, source)) in sources.iter().enumerate() {
+        let path = dir.join(format!("{index}.txt"));
+        std::fs::write(&path, source).unwrap();
+        inline.extend([flag.to_string(), source.to_string()]);
+        files.extend([flag.to_string(), format!("@{}", path.display())]);
+    }
+    let inline = cli_plan(&inline.iter().map(String::as_str).collect::<Vec<_>>());
+    let files = cli_plan(&files.iter().map(String::as_str).collect::<Vec<_>>());
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    for record in [
+        br#"{"tenant":"acme","status":"open","amount":12,"id":1}"#.as_slice(),
+        br#"{"tenant":"acme","status":"open","amount":3,"id":2}"#,
+        br#"{"tenant":"other","status":"open","amount":12,"id":3}"#,
+        br#"{"tenant":"acme","status":"void","amount":12,"id":4}"#,
+        br#"{"tenant":"acme","deleted":true,"amount":12,"id":5}"#,
+        br#"{"tenant":"acme","amount":-1,"id":6}"#,
+    ] {
+        assert_eq!(
+            run(&files, Some(record)).unwrap(),
+            run(&inline, Some(record)).unwrap(),
+            "{}",
+            String::from_utf8_lossy(record)
+        );
     }
 }

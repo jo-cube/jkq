@@ -253,7 +253,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jkq"
-version = "0.23.0"
+version = "0.24.0"
 dependencies = [
  "chrono",
  "clap",
@@ -275,8 +275,8 @@ dependencies = [
 
 [[package]]
 name = "jx"
-version = "0.3.0"
-source = "git+https://github.com/jo-cube/jx.git?tag=v0.3.0#ccf90176a5346b9f9a4ff39a593b7c698244e0a4"
+version = "0.4.0"
+source = "git+https://github.com/jo-cube/jx.git?tag=v0.4.0#0a168d9c1d658c19d455158453275d6425766bcd"
 dependencies = [
  "base64",
  "regress",

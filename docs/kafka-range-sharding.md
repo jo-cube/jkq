@@ -315,14 +315,14 @@ Example integrated commands for the retained Zstandard workload:
 cargo build --release --locked
 /usr/bin/time -l target/release/jkq \
   -b localhost:19092 -t jkq-zstd -p 0 -o 0 --end-offset 4194303 \
-  --range-sharding --unordered --consumers 8 -j 8 -f '' \
+  --range-sharding --unordered --consumers 8 --threads 8 -f '' \
   -X broker.address.family=v4 -X queued.max.messages.kbytes=8192 >/dev/null
 ```
 
 Repeat three times at 1/2/4/8/16 consumers, dividing 65,536 KiB by the client
 count to hold the aggregate nominal queue budget fixed. Change topic and end
 to `jkq-lz4` / `2097151` for LZ4. For processing controls add
-`--on-invalid-json fail` or `--project '{"id": id}'`; keep `-j 8` fixed.
+`--on-invalid-json fail` or `--project '{"id": id}'`; keep `--threads 8` fixed.
 Compare `-X fetch.queue.backoff.ms=10` separately. Remove only the queue-size
 override to measure native default memory multiplication.
 

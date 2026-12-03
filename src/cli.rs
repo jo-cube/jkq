@@ -12,7 +12,7 @@ use clap::{Arg, ArgAction, ArgMatches, Args, Command, FromArgMatches, Parser, Va
 use crate::{
     output::{CompiledFormat, OutputRequirements, TimestampFormat},
     transform::{
-        PredicateSource, TransformPlan, build_plan,
+        ExpressionSource, PredicateSource, TransformPlan, build_plan,
         jsonata::{ErrorPolicies, EvaluationPolicy, InvalidJsonPolicy},
     },
 };
@@ -23,218 +23,327 @@ const DEFAULT_MAX_INFLIGHT_PER_PARTITION: usize = 8_192;
 const MAX_CONSUMERS: usize = 128;
 pub(crate) const MAX_ASSIGNED_PARTITIONS: usize = 100_000;
 
-const LONG_HELP: &str = "\
-RECORD PIPELINE:
-  1. Drop stage: --drop-if, --drop-unless, --keep-if (and *-file variants)
-     evaluate in command-line order; first match drops the record.
-  2. Tombstone stage: --tombstone-if, --tombstone-unless (and *-file variants)
-     evaluate in command-line order; first match tombstones (or drops with
-     --drop-tombstones).
-  3. Output: --project / --project-file reshapes surviving records; otherwise
-     exact source bytes pass through.
+const SOURCE: &str = "Source and range";
+const SELECTION: &str = "Selection and actions (JSONata; predicates must return true or false)";
+const OUTPUT: &str = "Output";
+const ERRORS: &str = "Errors (per record)";
+const RUNTIME: &str = "Runtime";
+const KAFKA: &str = "Kafka configuration";
 
-TOMBSTONES & METADATA PREDICATES:
-  - --drop-tombstones drops both source Kafka tombstones and predicate-generated
-    tombstones immediately.
-  - Metadata-only predicates (e.g. --keep-if '$meta.key = \"user-42\"') run on
-    both normal records and source tombstones automatically -- no --defer-json
-    needed.
-  - Payload predicates (e.g. --keep-if 'status = \"active\"') and --project skip
-    source tombstones by default so surviving tombstones remain tombstones.
-  - IMPORTANT: A single combined metadata+payload predicate (e.g.
-    --keep-if '$meta.key = \"user-42\" and status = \"active\"') depends on the
-    payload and therefore skips tombstones. Split metadata and payload checks
-    into separate flags when you want tombstones filtered by key/metadata too:
-      --keep-if '$meta.key = \"user-42\"' --keep-if 'status = \"active\"'
-  - Use --defer-json to skip JSON validation before metadata drops, or to let
-    source tombstones evaluate payload expressions / --project with absent input.
+const ABOUT: &str = "\
+Read a range of one Kafka topic, filter and reshape JSON records, and write
+them to stdout.";
 
-JSONATA NOTES ($meta, $vars, missing fields):
-  - All predicates require a strict Boolean result (true/false).
-  - In JSONata, missing != \"x\" evaluates to false (keeping missing records).
-    Prefer positive checks such as --keep-if 'tenant = $vars.tenant' or
-    --drop-if '$not(tenant = $vars.tenant)'.
-  - $meta fields: topic, partition, offset (decimal string), timestamp (ms|null),
-    timestampType (\"createTime\"|\"logAppendTime\"|null), key, keyEncoding,
-    keyLength, headers ([{name,value,valueEncoding,valueLength}]),
-    valueLength (-1 for tombstones), isTombstone (boolean).
-  - $vars: immutable strict JSON object supplied via --vars or --vars-file.
+const LONG_ABOUT: &str = "\
+Read a range of one Kafka topic, filter and reshape JSON records, and write
+them to stdout. By default every partition is read from the beginning to the
+end captured at startup, then jkq exits. Order is kept within each partition.
+Expression and --vars values starting with @ are read from that file.";
 
-OFFSETS (-o / --offset):
-  beginning | end | <offset> | -<last_n>
-  s@<epoch_ms | ISO-8601 | -duration>   start timestamp (e.g. s@2026-01-02T00:00:00Z, s@-1h)
-  e@<epoch_ms | ISO-8601 | -duration>   exclusive end timestamp (durations: ms, s, m, h, d)
+const AFTER_HELP: &str = "\
+Pipeline: --meta-if → tombstones → JSON validation → keep/drop → tombstone-if/-unless → project → output
+Exit: 0 done, 1 runtime error, 2 usage/config/compile error, 130/143 signal";
 
-FORMAT PLACEHOLDERS (-f / --payload-format):
-  %t topic  %p partition  %o offset  %T timestamp_ms (-1)  %a action
-  %k key    %K key_len (-1)  %h headers  %% literal %
-  %s post-transform payload  %S payload_len (-1 tombstone)  %L source_len  %R 4B BE len
+const AFTER_LONG_HELP: &str = "\
+Pipeline: --meta-if → tombstones → JSON validation → keep/drop → tombstone-if/-unless → project → output
+  1. --meta-if sees every record, including source tombstones, without parsing
+     JSON. Only $meta and $vars are bound; all gates must return true.
+  2. Source tombstones are dropped with --drop-tombstones, otherwise emitted
+     unchanged; they skip JSON validation, payload predicates and --project.
+  3. JSON is validated once when a payload stage, JSON-payload envelope, or
+     --validate-json needs it. --on-invalid-json selects the failure policy.
+  4. --keep-if/--drop-if run in command-line order, then --tombstone-if, then
+     --tombstone-unless; the first trigger wins.
+  5. --project reshapes surviving records; otherwise exact source bytes pass.
 
-EXAMPLES:
-  # All records (including tombstones) for one key on a compacted topic:
-  jkq -b localhost:9092 -t users --snapshot --keep-if '$meta.key = \"user-42\"' -J
+JSONata:
+  Predicates must return true or false; missing != \"x\" is false, so prefer
+  positive checks such as --keep-if 'tenant = $vars.tenant'.
+  $meta: topic, partition, offset (decimal string), timestamp (ms|null),
+  timestampType, key, keyEncoding, keyLength,
+  headers ([{name,value,valueEncoding,valueLength}]), valueLength (-1 for
+  tombstones), isTombstone. Unknown static $meta fields are startup errors;
+  dynamic access is unchecked. $vars: the --vars object.
+  Metadata-only payload predicates warn: use --meta-if to see tombstones too.
+  -q silences these warnings.
 
-  # Filter by key (including tombstones) and project non-tombstone payloads:
-  jkq -b localhost:9092 -t users --snapshot \\
-    --keep-if '$meta.key = \"user-42\"' --project '{\"id\": id, \"email\": email}' -J
+Offsets (-o):
+  beginning | end | N | -N (N before the end)
+  s@TIME   start at the first record at or after TIME
+  e@TIME   exclusive end timestamp
+  TIME is epoch milliseconds, ISO 8601, or -DURATION (ms, s, m, h, d)
 
-  # Last hour of production events without tombstones:
-  jkq -b localhost:9092 -t events -o s@-1h --snapshot --drop-tombstones \\
+Format placeholders (-f, --payload-format):
+  %t topic  %p partition  %o offset  %T timestamp ms (-1)  %a action
+  %k key  %K key length (-1)  %h headers  %% literal %
+  %s post-transform payload  %S payload length (-1 tombstone)
+  %L source length  %R 4-byte big-endian payload length
+
+Examples:
+  # Bounded export of a topic as NDJSON
+  jkq -b localhost:9092 -t events > events.ndjson
+  # All records, tombstones included, for one key on a compacted topic
+  jkq -b localhost:9092 -t users --meta-if '$meta.key = \"user-42\"' -J
+  # Policy tombstoning with $vars, binary framed
+  jkq -b localhost:9092 -t events --vars @policy.json \\
+    --tombstone-if '$lookup($vars.blacklist, tenant) = true' -f '%K\\t%k%R%s'
+  # Last hour of production events without tombstones
+  jkq -b localhost:9092 -t events -o s@-1h --drop-tombstones \\
     --keep-if 'environment = \"production\"'
-";
+  # Tail new records forever
+  jkq -b localhost:9092 -t events -o end --follow -u
+
+Exit: 0 done, 1 runtime error, 2 usage/config/compile error, 130/143 signal";
 
 #[derive(Debug, Parser)]
 #[command(
     version,
-    about = "Filter and transform JSON records from directly assigned Kafka partitions",
-    after_long_help = LONG_HELP
+    about = ABOUT,
+    long_about = LONG_ABOUT,
+    override_usage = "jkq -b BROKERS -t TOPIC [OPTIONS]",
+    after_help = AFTER_HELP,
+    after_long_help = AFTER_LONG_HELP,
+    disable_help_flag = true,
+    disable_version_flag = true,
+    max_term_width = 100
 )]
 pub struct RawCli {
-    /// Comma-separated bootstrap broker list
-    #[arg(short = 'b', long)]
+    /// Bootstrap servers (or bootstrap.servers in -F/-X)
+    #[arg(short = 'b', long, value_name = "LIST", help_heading = SOURCE)]
     brokers: Option<String>,
-    /// Kafka topic to consume
-    #[arg(short = 't', long)]
+    /// Topic to read
+    #[arg(short = 't', long, value_name = "TOPIC", help_heading = SOURCE)]
     topic: String,
-    /// Partitions to consume; defaults to all topic partitions
-    #[arg(short = 'p', long = "partition", allow_negative_numbers = true)]
+    /// Partitions, e.g. 0,2,4-7; repeatable [default: all]
+    #[arg(
+        short = 'p',
+        long = "partition",
+        value_name = "SET",
+        allow_negative_numbers = true,
+        help_heading = SOURCE
+    )]
     partitions: Vec<String>,
-    /// Start position or s@/e@ timestamp boundary
-    #[arg(short = 'o', long = "offset", allow_hyphen_values = true)]
+    /// beginning|end|N|-N|s@TIME, and end e@TIME [default: beginning]
+    #[arg(
+        short = 'o',
+        long = "offset",
+        value_name = "POS",
+        allow_hyphen_values = true,
+        help_heading = SOURCE
+    )]
     offsets: Vec<String>,
-    /// Exclusive end offset for every assigned partition
-    #[arg(long, allow_hyphen_values = true)]
+    /// Exclusive end offset for every partition
+    #[arg(long, value_name = "N", allow_hyphen_values = true, help_heading = SOURCE)]
     end_offset: Option<i64>,
-    /// Maximum admitted input records
-    #[arg(short = 'c', long)]
-    count: Option<u64>,
-    /// Maximum admitted input records per partition
-    #[arg(long, conflicts_with = "count")]
-    count_per_partition: Option<u64>,
-    /// Exit after reaching the current end of every partition
-    #[arg(short = 'e', long)]
+    /// Stop at each partition's current end, not the startup end
+    #[arg(short = 'e', long, help_heading = SOURCE)]
     exit_at_end: bool,
-    /// Capture startup high watermarks as fixed exclusive ends
-    #[arg(long)]
-    snapshot: bool,
+    /// Never stop; keep reading new records
+    #[arg(
+        long,
+        conflicts_with_all = ["exit_at_end", "end_offset", "range_sharding"],
+        help_heading = SOURCE
+    )]
+    follow: bool,
+    /// Stop after reading N records (counted before filtering)
+    #[arg(short = 'c', long, value_name = "N", help_heading = SOURCE)]
+    count: Option<u64>,
+    /// Stop each partition after reading N records
+    #[arg(long, value_name = "N", conflicts_with = "count", help_heading = SOURCE)]
+    count_per_partition: Option<u64>,
+    /// Keep records where metadata EXPR is true; repeatable, never parses JSON
+    #[arg(long, value_name = "EXPR", help_heading = SELECTION)]
+    meta_if: Vec<String>,
+    /// Drop source Kafka tombstones after --meta-if
+    #[arg(long, help_heading = SELECTION)]
+    drop_tombstones: bool,
     #[command(flatten)]
     predicates: PredicateArgs,
-    /// Drop source and predicate-generated tombstones before projection
-    #[arg(long)]
-    drop_tombstones: bool,
-    /// Prepare JSON only when reached expressions or output require it; inspect source tombstones
-    #[arg(long)]
-    defer_json: bool,
-    /// Project each surviving record with this JSONata expression
-    #[arg(long, conflicts_with = "project_file")]
+    /// Replace the payload with EXPR's JSON result
+    #[arg(long, value_name = "EXPR", help_heading = SELECTION)]
     project: Option<String>,
-    /// Read the --project JSONata expression from a UTF-8 file
-    #[arg(long, value_name = "PATH", conflicts_with = "project")]
-    project_file: Option<PathBuf>,
-    /// Strict JSON object available as $vars
-    #[arg(long, value_name = "OBJECT")]
+    /// JSON object bound as $vars
+    #[arg(long, value_name = "OBJECT|@PATH", help_heading = SELECTION)]
     vars: Option<String>,
-    /// Read the strict JSON object available as $vars from a file
-    #[arg(long, value_name = "PATH", conflicts_with = "vars")]
-    vars_file: Option<PathBuf>,
-    /// Build each non-tombstone payload before final -f formatting
-    #[arg(long, value_name = "FORMAT", conflicts_with = "json_envelope")]
-    payload_format: Option<String>,
-    /// Format output with kcat-compatible placeholders
+    /// Validate JSON even when no payload stage needs it
+    #[arg(long, help_heading = SELECTION)]
+    validate_json: bool,
+    /// kcat placeholders %t %p %o %T %k %K %h %s %S %R %L %a
     #[arg(
         short = 'f',
         long,
+        value_name = "FMT",
         default_value = "%s\\n",
-        conflicts_with = "json_envelope"
+        conflicts_with = "json_envelope",
+        help_heading = OUTPUT
     )]
     format: String,
-    /// Emit a binary-safe jkq JSON envelope instead of -f output
-    #[arg(short = 'J', long, conflicts_with = "format")]
+    /// Build the payload from placeholders before -f
+    #[arg(
+        long,
+        value_name = "FMT",
+        conflicts_with = "json_envelope",
+        help_heading = OUTPUT
+    )]
+    payload_format: Option<String>,
+    /// One JSON object per record (jkq schema, not kcat's)
+    #[arg(short = 'J', long, conflicts_with = "format", help_heading = OUTPUT)]
     json_envelope: bool,
-    /// Payload representation for -J envelopes
+    /// Payload as a string or embedded JSON
     #[arg(
         long,
         value_enum,
-        value_name = "MODE",
+        value_name = "string|json",
         default_value = "string",
-        requires = "json_envelope"
+        hide_possible_values = true,
+        requires = "json_envelope",
+        help_heading = OUTPUT
     )]
     envelope_payload: EnvelopePayload,
-    /// Format -J timestamps as UTC ISO 8601 instead of Unix milliseconds
-    #[arg(long, value_parser = ["iso8601"], requires = "json_envelope")]
-    timestamp_format: Option<String>,
-    /// Flush stdout after every output record
-    #[arg(short = 'u', long)]
+    /// Envelope timestamps
+    #[arg(
+        long,
+        value_enum,
+        value_name = "ms|iso8601",
+        default_value = "ms",
+        hide_possible_values = true,
+        requires = "json_envelope",
+        help_heading = OUTPUT
+    )]
+    timestamp_format: RawTimestampFormat,
+    /// Flush after every record
+    #[arg(short = 'u', long, help_heading = OUTPUT)]
     unbuffered: bool,
-    /// Write final statistics to stderr
-    #[arg(long)]
-    stats: bool,
-    /// Write periodic statistics, for example 500ms, 5s, or 1m
-    #[arg(long, value_parser = parse_duration)]
-    stats_interval: Option<Duration>,
-    /// Suppress non-error diagnostics
-    #[arg(short = 'q', long)]
-    quiet: bool,
-    /// Number of Kafka consumers
-    #[arg(long, default_value_t = 1)]
-    consumers: usize,
-    /// Split bounded partition ranges across consumers; requires --unordered
-    #[arg(long)]
-    range_sharding: bool,
-    /// Emit records in completion order
-    #[arg(long)]
-    unordered: bool,
-    /// Maximum admitted records awaiting ordered drain
-    #[arg(long, default_value_t = DEFAULT_MAX_INFLIGHT_RECORDS)]
-    max_inflight_records: usize,
-    /// Owned source-byte admission budget; supports KiB, MiB, and GiB
-    #[arg(long, default_value = DEFAULT_MAX_INFLIGHT_BYTES, value_parser = parse_size)]
-    max_inflight_bytes: usize,
-    /// Maximum admitted records per partition
-    #[arg(long, default_value_t = DEFAULT_MAX_INFLIGHT_PER_PARTITION)]
-    max_inflight_per_partition: usize,
-    /// Policy for malformed non-tombstone payloads
-    #[arg(long, value_enum)]
+    /// [default: fail]
+    #[arg(
+        long,
+        value_enum,
+        value_name = "fail|drop|tombstone|pass",
+        hide_possible_values = true,
+        help_heading = ERRORS
+    )]
     on_invalid_json: Option<RawInvalidJsonPolicy>,
-    /// Policy for JSONata predicate or projection failures
-    #[arg(long, value_enum, default_value_t = RawEvaluationPolicy::Fail)]
+    #[arg(
+        long,
+        value_enum,
+        value_name = "fail|drop|tombstone",
+        default_value_t = RawEvaluationPolicy::Fail,
+        hide_possible_values = true,
+        help_heading = ERRORS
+    )]
     on_eval_error: RawEvaluationPolicy,
-    /// Policy for recoverable Kafka record errors
-    #[arg(long, value_enum, default_value_t = KafkaErrorPolicy::Fail)]
+    #[arg(
+        long,
+        value_enum,
+        value_name = "fail|skip",
+        default_value_t = KafkaErrorPolicy::Fail,
+        hide_possible_values = true,
+        help_heading = ERRORS
+    )]
     on_kafka_error: KafkaErrorPolicy,
-    /// Librdkafka key=value configuration file
-    #[arg(short = 'F', long)]
+    /// Kafka consumers polling in parallel
+    #[arg(long, value_name = "N", default_value_t = 1, help_heading = RUNTIME)]
+    consumers: usize,
+    /// Split each range across consumers (needs --unordered)
+    #[arg(long, help_heading = RUNTIME)]
+    range_sharding: bool,
+    /// Emit in completion order
+    #[arg(long, help_heading = RUNTIME)]
+    unordered: bool,
+    /// JSON worker threads
+    #[arg(
+        long,
+        value_name = "N",
+        default_value = "auto",
+        value_parser = parse_threads,
+        help_heading = RUNTIME
+    )]
+    threads: WorkerThreads,
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = DEFAULT_MAX_INFLIGHT_RECORDS,
+        help_heading = RUNTIME
+    )]
+    max_inflight_records: usize,
+    /// Source bytes admitted, not RSS
+    #[arg(
+        long,
+        value_name = "SIZE",
+        default_value = DEFAULT_MAX_INFLIGHT_BYTES,
+        value_parser = parse_size,
+        help_heading = RUNTIME
+    )]
+    max_inflight_bytes: usize,
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = DEFAULT_MAX_INFLIGHT_PER_PARTITION,
+        help_heading = RUNTIME
+    )]
+    max_inflight_per_partition: usize,
+    /// Final counters on stderr
+    #[arg(long, help_heading = RUNTIME)]
+    stats: bool,
+    /// Periodic counters, e.g. 5s
+    #[arg(
+        long,
+        value_name = "DURATION",
+        value_parser = parse_duration,
+        help_heading = RUNTIME
+    )]
+    stats_interval: Option<Duration>,
+    /// Only errors on stderr
+    #[arg(short = 'q', long, help_heading = RUNTIME)]
+    quiet: bool,
+    /// librdkafka key=value file (no implicit discovery)
+    #[arg(short = 'F', long, value_name = "PATH", help_heading = KAFKA)]
     config: Option<PathBuf>,
-    /// Librdkafka key=value property; repeatable
-    #[arg(short = 'X', long = "property")]
+    /// librdkafka property; repeatable, later wins
+    #[arg(short = 'X', long = "property", value_name = "KEY=VALUE", help_heading = KAFKA)]
     properties: Vec<String>,
-    /// Validate local configuration and exit without connecting
-    #[arg(long)]
+    /// Validate everything locally, do not connect
+    #[arg(long, help_heading = KAFKA)]
     check: bool,
+    /// Help (--help adds pipeline, offsets and examples)
+    #[arg(short = 'h', long, action = ArgAction::Help, help_heading = KAFKA)]
+    help: Option<bool>,
+    /// Version
+    #[arg(short = 'V', long, action = ArgAction::Version, help_heading = KAFKA)]
+    version: Option<bool>,
 }
 
 #[derive(Debug)]
 struct RawPredicate {
     value: String,
-    is_file: bool,
     flag: &'static str,
     trigger: bool,
-    origin: String,
+    ordinal: usize,
 }
 
 impl RawPredicate {
     fn resolve(self) -> Result<PredicateSource, String> {
-        let source = if self.is_file {
-            fs::read_to_string(&self.value)
-                .map_err(|error| format!("cannot read --{} {}: {error}", self.flag, self.value))?
-        } else {
-            self.value
-        };
+        let expression = read_value(self.flag, self.value)?;
         Ok(PredicateSource {
-            source,
+            source: expression.source,
             trigger: self.trigger,
-            origin: self.origin,
+            origin: format!("{} #{}", expression.origin, self.ordinal),
         })
+    }
+}
+
+/// Reads `@PATH` values as UTF-8 files; the origin names the option and file.
+fn read_value(flag: &str, value: String) -> Result<ExpressionSource, String> {
+    match value.strip_prefix('@') {
+        Some(path) => Ok(ExpressionSource {
+            source: fs::read_to_string(path)
+                .map_err(|error| format!("cannot read --{flag} {value}: {error}"))?,
+            origin: format!("--{flag} {value}"),
+        }),
+        None => Ok(ExpressionSource {
+            source: value,
+            origin: format!("--{flag}"),
+        }),
     }
 }
 
@@ -244,78 +353,48 @@ struct PredicateArgs {
     tombstones: Vec<RawPredicate>,
 }
 
+const DROP_PREDICATES: &[(&str, &str, bool, &str)] = &[
+    (
+        "keep_if",
+        "keep-if",
+        false,
+        "Keep records where EXPR is true; repeatable",
+    ),
+    (
+        "drop_if",
+        "drop-if",
+        true,
+        "Drop records where EXPR is true; repeatable",
+    ),
+];
+
+const TOMBSTONE_PREDICATES: &[(&str, &str, bool, &str)] = &[
+    (
+        "tombstone_if",
+        "tombstone-if",
+        true,
+        "Emit a tombstone where EXPR is true; repeatable",
+    ),
+    (
+        "tombstone_unless",
+        "tombstone-unless",
+        false,
+        "Emit a tombstone where EXPR is false; repeatable",
+    ),
+];
+
 impl Args for PredicateArgs {
     fn augment_args(mut command: Command) -> Command {
-        for (id, flag, value_name, help) in [
-            (
-                "drop_if",
-                "drop-if",
-                "EXPR",
-                "Drop records when this JSONata predicate returns Boolean true; repeatable",
-            ),
-            (
-                "drop_if_file",
-                "drop-if-file",
-                "PATH",
-                "Read a --drop-if JSONata predicate from a UTF-8 file; repeatable",
-            ),
-            (
-                "drop_unless",
-                "drop-unless",
-                "EXPR",
-                "Drop records when this JSONata predicate returns Boolean false; repeatable",
-            ),
-            (
-                "drop_unless_file",
-                "drop-unless-file",
-                "PATH",
-                "Read a --drop-unless JSONata predicate from a UTF-8 file; repeatable",
-            ),
-            (
-                "keep_if",
-                "keep-if",
-                "EXPR",
-                "Keep only records where this JSONata predicate returns Boolean true (drops on false); repeatable",
-            ),
-            (
-                "keep_if_file",
-                "keep-if-file",
-                "PATH",
-                "Read a --keep-if JSONata predicate from a UTF-8 file; repeatable",
-            ),
-            (
-                "tombstone_if",
-                "tombstone-if",
-                "EXPR",
-                "Tombstone records when this JSONata predicate returns Boolean true; repeatable",
-            ),
-            (
-                "tombstone_if_file",
-                "tombstone-if-file",
-                "PATH",
-                "Read a --tombstone-if JSONata predicate from a UTF-8 file; repeatable",
-            ),
-            (
-                "tombstone_unless",
-                "tombstone-unless",
-                "EXPR",
-                "Tombstone records when this JSONata predicate returns Boolean false; repeatable",
-            ),
-            (
-                "tombstone_unless_file",
-                "tombstone-unless-file",
-                "PATH",
-                "Read a --tombstone-unless JSONata predicate from a UTF-8 file; repeatable",
-            ),
-        ] {
+        for &(id, flag, _, help) in DROP_PREDICATES.iter().chain(TOMBSTONE_PREDICATES) {
             command = command.arg(
                 Arg::new(id)
                     .long(flag)
-                    .value_name(value_name)
+                    .value_name("EXPR")
                     .num_args(1)
                     .action(ArgAction::Append)
                     .value_parser(clap::value_parser!(String))
-                    .help(help),
+                    .help(help)
+                    .help_heading(SELECTION),
             );
         }
         command
@@ -329,100 +408,25 @@ impl Args for PredicateArgs {
 impl FromArgMatches for PredicateArgs {
     fn from_arg_matches(matches: &ArgMatches) -> Result<Self, clap::Error> {
         Ok(Self {
-            drops: ordered_predicates(
-                matches,
-                &[
-                    ("drop_if", "drop-if", false, true, "drop predicate"),
-                    (
-                        "drop_if_file",
-                        "drop-if-file",
-                        true,
-                        true,
-                        "drop-if-file predicate",
-                    ),
-                    (
-                        "drop_unless",
-                        "drop-unless",
-                        false,
-                        false,
-                        "drop-unless predicate",
-                    ),
-                    (
-                        "drop_unless_file",
-                        "drop-unless-file",
-                        true,
-                        false,
-                        "drop-unless-file predicate",
-                    ),
-                    ("keep_if", "keep-if", false, false, "keep-if predicate"),
-                    (
-                        "keep_if_file",
-                        "keep-if-file",
-                        true,
-                        false,
-                        "keep-if-file predicate",
-                    ),
-                ],
-            ),
-            tombstones: ordered_predicates(
-                matches,
-                &[
-                    (
-                        "tombstone_if",
-                        "tombstone-if",
-                        false,
-                        true,
-                        "tombstone predicate",
-                    ),
-                    (
-                        "tombstone_if_file",
-                        "tombstone-if-file",
-                        true,
-                        true,
-                        "tombstone-if-file predicate",
-                    ),
-                    (
-                        "tombstone_unless",
-                        "tombstone-unless",
-                        false,
-                        false,
-                        "tombstone-unless predicate",
-                    ),
-                    (
-                        "tombstone_unless_file",
-                        "tombstone-unless-file",
-                        true,
-                        false,
-                        "tombstone-unless-file predicate",
-                    ),
-                ],
-            ),
+            drops: ordered_predicates(matches, DROP_PREDICATES),
+            tombstones: TOMBSTONE_PREDICATES
+                .iter()
+                .flat_map(|option| ordered_predicates(matches, std::slice::from_ref(option)))
+                .collect(),
         })
     }
 
     fn update_from_arg_matches(&mut self, matches: &ArgMatches) -> Result<(), clap::Error> {
         let updated = Self::from_arg_matches(matches)?;
-        if [
-            "drop_if",
-            "drop_if_file",
-            "drop_unless",
-            "drop_unless_file",
-            "keep_if",
-            "keep_if_file",
-        ]
-        .into_iter()
-        .any(|id| matches.contains_id(id))
+        if DROP_PREDICATES
+            .iter()
+            .any(|(id, ..)| matches.contains_id(id))
         {
             self.drops = updated.drops;
         }
-        if [
-            "tombstone_if",
-            "tombstone_if_file",
-            "tombstone_unless",
-            "tombstone_unless_file",
-        ]
-        .into_iter()
-        .any(|id| matches.contains_id(id))
+        if TOMBSTONE_PREDICATES
+            .iter()
+            .any(|(id, ..)| matches.contains_id(id))
         {
             self.tombstones = updated.tombstones;
         }
@@ -432,11 +436,11 @@ impl FromArgMatches for PredicateArgs {
 
 fn ordered_predicates(
     matches: &ArgMatches,
-    options: &[(&str, &'static str, bool, bool, &str)],
+    options: &[(&str, &'static str, bool, &str)],
 ) -> Vec<RawPredicate> {
     let mut predicates: Vec<_> = options
         .iter()
-        .flat_map(|&(id, flag, is_file, trigger, category)| {
+        .flat_map(|&(id, flag, trigger, _)| {
             matches
                 .indices_of(id)
                 .into_iter()
@@ -448,10 +452,9 @@ fn ordered_predicates(
                         position,
                         RawPredicate {
                             value: value.clone(),
-                            is_file,
                             flag,
                             trigger,
-                            origin: format!("{category} #{}", ordinal + 1),
+                            ordinal: ordinal + 1,
                         },
                     )
                 })
@@ -481,9 +484,15 @@ enum RawEvaluationPolicy {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum RawTimestampFormat {
+    Ms,
+    Iso8601,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 pub enum KafkaErrorPolicy {
     Fail,
-    Continue,
+    Skip,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -491,7 +500,7 @@ pub enum EnvelopePayload {
     /// Encode bytes as a UTF-8 or base64 string; does not force JSON parsing
     String,
     /// Embed valid JSON; forces validation and compacts pass-through payloads
-    Value,
+    Json,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -508,6 +517,12 @@ pub enum EndPosition {
     ExclusiveOffset(i64),
     TimestampMillis(i64),
     Snapshot,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorkerThreads {
+    Auto,
+    Exact(usize),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -538,6 +553,7 @@ pub struct RuntimeConfig {
     pub consumers: usize,
     pub range_sharding: bool,
     pub unordered: bool,
+    pub threads: WorkerThreads,
     pub limits: RuntimeLimits,
     pub transform: TransformPlan,
     pub output: OutputPlan,
@@ -592,7 +608,7 @@ impl OutputPlan {
     }
 
     pub fn embeds_json(&self) -> bool {
-        matches!(self, Self::Envelope(EnvelopePayload::Value))
+        matches!(self, Self::Envelope(EnvelopePayload::Json))
     }
 }
 
@@ -631,13 +647,13 @@ impl RawCli {
         }
 
         let (start, explicit_end) = resolve_offsets(&self.offsets, self.end_offset)?;
-        if self.snapshot && explicit_end.is_some() {
-            return Err("snapshot cannot be combined with an explicit end boundary".to_owned());
+        if self.follow && explicit_end.is_some() {
+            return Err("--follow cannot be combined with an end boundary".to_owned());
         }
-        let end = if self.snapshot {
-            Some(EndPosition::Snapshot)
-        } else {
-            explicit_end
+        let end = match explicit_end {
+            Some(end) => Some(end),
+            None if self.follow || self.exit_at_end => None,
+            None => Some(EndPosition::Snapshot),
         };
 
         if self.range_sharding {
@@ -645,9 +661,7 @@ impl RawCli {
                 return Err("--range-sharding requires --unordered".to_owned());
             }
             if end.is_none() {
-                return Err(
-                    "--range-sharding requires --snapshot or a fixed end boundary".to_owned(),
-                );
+                return Err("--range-sharding requires a fixed end boundary, not -e".to_owned());
             }
             if self.count_per_partition.is_some() {
                 return Err(
@@ -657,16 +671,14 @@ impl RawCli {
         }
 
         let envelope_payload = self.envelope_payload;
-        if envelope_payload == EnvelopePayload::Value
+        if envelope_payload == EnvelopePayload::Json
             && self.on_invalid_json == Some(RawInvalidJsonPolicy::Pass)
         {
             return Err(
-                "--envelope-payload value cannot be combined with --on-invalid-json pass"
-                    .to_owned(),
+                "--envelope-payload json cannot be combined with --on-invalid-json pass".to_owned(),
             );
         }
-        let force_json_validation = !self.defer_json
-            && (self.on_invalid_json.is_some() || envelope_payload == EnvelopePayload::Value);
+        let force_json_validation = self.validate_json || envelope_payload == EnvelopePayload::Json;
         let invalid_json = match self.on_invalid_json.unwrap_or(RawInvalidJsonPolicy::Fail) {
             RawInvalidJsonPolicy::Fail => InvalidJsonPolicy::Fail,
             RawInvalidJsonPolicy::Drop => InvalidJsonPolicy::Drop,
@@ -678,14 +690,24 @@ impl RawCli {
             RawEvaluationPolicy::Drop => EvaluationPolicy::Drop,
             RawEvaluationPolicy::Tombstone => EvaluationPolicy::Tombstone,
         };
-        let file_variables = self
-            .vars_file
-            .as_ref()
-            .map(|path| {
-                fs::read_to_string(path)
-                    .map_err(|error| format!("cannot read --vars-file {}: {error}", path.display()))
-            })
+        let variables = self
+            .vars
+            .map(|value| read_value("vars", value))
             .transpose()?;
+        let metadata_gates = self
+            .meta_if
+            .into_iter()
+            .enumerate()
+            .map(|(index, value)| {
+                RawPredicate {
+                    value,
+                    flag: "meta-if",
+                    trigger: false,
+                    ordinal: index + 1,
+                }
+                .resolve()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let drops = self
             .predicates
             .drops
@@ -698,24 +720,19 @@ impl RawCli {
             .into_iter()
             .map(RawPredicate::resolve)
             .collect::<Result<Vec<_>, _>>()?;
-        let file_projection = self
-            .project_file
-            .as_ref()
-            .map(|path| {
-                fs::read_to_string(path).map_err(|error| {
-                    format!("cannot read --project-file {}: {error}", path.display())
-                })
-            })
+        let projection = self
+            .project
+            .map(|value| read_value("project", value))
             .transpose()?;
-        let mut transform = build_plan(
+        let transform = build_plan(
+            &metadata_gates,
             &drops,
             &tombstones,
             self.drop_tombstones,
-            file_projection.as_deref().or(self.project.as_deref()),
-            file_variables.as_deref().or(self.vars.as_deref()),
+            projection.as_ref(),
+            variables.as_ref(),
             force_json_validation,
         )?;
-        transform.defer_json = self.defer_json;
         let output = if self.json_envelope {
             OutputPlan::Envelope(envelope_payload)
         } else {
@@ -783,6 +800,7 @@ impl RawCli {
             consumers: self.consumers,
             range_sharding: self.range_sharding,
             unordered: self.unordered,
+            threads: self.threads,
             limits: RuntimeLimits {
                 max_inflight_records: self.max_inflight_records,
                 max_inflight_bytes: self.max_inflight_bytes,
@@ -790,10 +808,9 @@ impl RawCli {
             },
             transform,
             output,
-            timestamp_format: if self.timestamp_format.is_some() {
-                TimestampFormat::Iso8601
-            } else {
-                TimestampFormat::Milliseconds
+            timestamp_format: match self.timestamp_format {
+                RawTimestampFormat::Ms => TimestampFormat::Milliseconds,
+                RawTimestampFormat::Iso8601 => TimestampFormat::Iso8601,
             },
             errors: ErrorPolicies {
                 invalid_json,
@@ -913,7 +930,7 @@ fn resolve_offsets(
 
 fn parse_timestamp_millis(value: &str, label: &str) -> Result<i64, String> {
     if let Some(relative) = value.strip_prefix('-') {
-        let duration = parse_relative_duration(relative).map_err(|_| {
+        let duration = parse_duration(relative).map_err(|_| {
             format!(
                 "{label} must be Unix epoch milliseconds, RFC 3339/ISO 8601, or a relative duration (for example -1h or -5m)"
             )
@@ -945,7 +962,7 @@ fn parse_timestamp_millis(value: &str, label: &str) -> Result<i64, String> {
     ))
 }
 
-fn parse_relative_duration(value: &str) -> Result<Duration, String> {
+fn parse_duration(value: &str) -> Result<Duration, String> {
     let (number, multiplier) = if let Some(value) = value.strip_suffix("ms") {
         (value, 1_u64)
     } else if let Some(value) = value.strip_suffix('s') {
@@ -999,24 +1016,14 @@ fn parse_config(source: &str) -> Result<BTreeMap<String, String>, String> {
     Ok(properties)
 }
 
-fn parse_duration(value: &str) -> Result<Duration, String> {
-    let (number, multiplier) = if let Some(value) = value.strip_suffix("ms") {
-        (value, 1_u64)
-    } else if let Some(value) = value.strip_suffix('s') {
-        (value, 1_000)
-    } else if let Some(value) = value.strip_suffix('m') {
-        (value, 60_000)
-    } else {
-        return Err("duration must end in ms, s, or m".to_owned());
-    };
-    let number = number
-        .parse::<u64>()
-        .map_err(|_| "duration must contain a positive integer".to_owned())?;
-    let milliseconds = number
-        .checked_mul(multiplier)
-        .filter(|value| *value > 0)
-        .ok_or_else(|| "duration must be positive and representable".to_owned())?;
-    Ok(Duration::from_millis(milliseconds))
+fn parse_threads(value: &str) -> Result<WorkerThreads, String> {
+    if value == "auto" {
+        return Ok(WorkerThreads::Auto);
+    }
+    match value.parse::<usize>() {
+        Ok(0) | Err(_) => Err("threads must be a positive integer or auto".to_owned()),
+        Ok(threads) => Ok(WorkerThreads::Exact(threads)),
+    }
 }
 
 fn parse_size(value: &str) -> Result<usize, String> {
@@ -1088,6 +1095,61 @@ mod tests {
     }
 
     #[test]
+    fn cli_reads_to_the_startup_end_unless_told_to_follow_or_exit_at_end() {
+        let base = ["jkq", "-b", "localhost", "-t", "events"];
+        for (extra, end, exit_at_end) in [
+            (vec![], Some(EndPosition::Snapshot), true),
+            (vec!["-o", "end"], Some(EndPosition::Snapshot), true),
+            (vec!["-e"], None, true),
+            (vec!["--follow"], None, false),
+            (
+                vec!["--end-offset", "5"],
+                Some(EndPosition::ExclusiveOffset(5)),
+                true,
+            ),
+        ] {
+            let config = resolve(&[base.as_slice(), extra.as_slice()].concat()).unwrap();
+            assert_eq!(config.end, end, "{extra:?}");
+            assert_eq!(config.exit_at_end, exit_at_end, "{extra:?}");
+        }
+        for extra in [
+            vec!["--follow", "-e"],
+            vec!["--follow", "--end-offset", "5"],
+            vec!["--follow", "-o", "e@1000"],
+            vec!["--follow", "--range-sharding", "--unordered"],
+        ] {
+            assert!(
+                resolve(&[base.as_slice(), extra.as_slice()].concat()).is_err(),
+                "{extra:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn options_replaced_by_one_spelling_are_unknown() {
+        for option in [
+            "--defer-json",
+            "--snapshot",
+            "--drop-unless",
+            "--drop-if-file",
+            "--drop-unless-file",
+            "--keep-if-file",
+            "--tombstone-if-file",
+            "--tombstone-unless-file",
+            "--project-file",
+            "--vars-file",
+        ] {
+            let error = RawCli::try_parse_from(["jkq", "-b", "x", "-t", "events", option, "true"])
+                .unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::UnknownArgument,
+                "{option}"
+            );
+        }
+    }
+
+    #[test]
     fn cli_defaults_to_all_partitions() {
         let all = resolve(&["jkq", "-b", "localhost", "-t", "events"]).unwrap();
         assert_eq!(all.partitions, None);
@@ -1095,11 +1157,25 @@ mod tests {
     }
 
     #[test]
-    fn evaluator_concurrency_is_not_a_cli_option() {
+    fn threads_default_to_auto_and_reject_zero() {
+        let base = ["jkq", "-b", "localhost", "-t", "events"];
+        assert_eq!(resolve(&base).unwrap().threads, WorkerThreads::Auto);
+        for (value, threads) in [
+            ("auto", WorkerThreads::Auto),
+            ("3", WorkerThreads::Exact(3)),
+        ] {
+            let config = resolve(&[base.as_slice(), &["--threads", value]].concat()).unwrap();
+            assert_eq!(config.threads, threads);
+        }
+        for value in ["0", "-1", "many", ""] {
+            assert!(
+                resolve(&[base.as_slice(), &["--threads", value]].concat()).is_err(),
+                "{value}"
+            );
+        }
         for option in ["-j", "--jobs"] {
             let error =
-                RawCli::try_parse_from(["jkq", "-b", "localhost", "-t", "events", option, "2"])
-                    .unwrap_err();
+                RawCli::try_parse_from([base.as_slice(), &[option, "2"]].concat()).unwrap_err();
             assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
         }
     }
@@ -1115,10 +1191,10 @@ mod tests {
     fn range_sharding_requires_unordered_fixed_bounds_and_no_partition_count() {
         let base = ["jkq", "-b", "x", "-t", "events", "--range-sharding"];
         for (extra, expected) in [
-            (vec!["--snapshot"], "requires --unordered"),
+            (vec![], "requires --unordered"),
             (vec!["--unordered", "-e"], "fixed end boundary"),
             (
-                vec!["--unordered", "--snapshot", "--count-per-partition", "1"],
+                vec!["--unordered", "--count-per-partition", "1"],
                 "cannot be combined",
             ),
         ] {
@@ -1128,11 +1204,7 @@ mod tests {
                     .contains(expected)
             );
         }
-        for boundary in [
-            vec!["--snapshot"],
-            vec!["--end-offset", "100"],
-            vec!["-o", "e@1000"],
-        ] {
+        for boundary in [vec![], vec!["--end-offset", "100"], vec!["-o", "e@1000"]] {
             let config = resolve(
                 &[
                     base.as_slice(),
@@ -1153,7 +1225,6 @@ mod tests {
                 "-t",
                 "events",
                 "--unordered",
-                "--snapshot",
                 "--consumers",
                 "4"
             ])
@@ -1240,7 +1311,7 @@ mod tests {
                 "t",
                 "-p",
                 "0",
-                "--snapshot",
+                "--follow",
                 "--end-offset",
                 "1",
             ],
@@ -1264,9 +1335,7 @@ mod tests {
                 "-p",
                 "0",
                 "--vars",
-                "{}",
-                "--vars-file",
-                "vars.json",
+                "@/nonexistent/jkq-vars.json",
             ],
             vec![
                 "jkq",
@@ -1277,7 +1346,7 @@ mod tests {
                 "-p",
                 "0",
                 "--envelope-payload",
-                "value",
+                "json",
             ],
             vec![
                 "jkq",
@@ -1289,7 +1358,7 @@ mod tests {
                 "0",
                 "-J",
                 "--envelope-payload",
-                "value",
+                "json",
                 "--on-invalid-json",
                 "pass",
             ],
@@ -1400,11 +1469,11 @@ mod tests {
     #[test]
     fn mixed_predicate_compile_errors_identify_the_option_occurrence() {
         for (if_flag, unless_flag, category) in [
-            ("--drop-if", "--drop-unless", "drop-unless predicate #2"),
+            ("--drop-if", "--keep-if", "--keep-if #2"),
             (
                 "--tombstone-if",
                 "--tombstone-unless",
-                "tombstone-unless predicate #2",
+                "--tombstone-unless #2",
             ),
         ] {
             let error = resolve(&[
@@ -1426,18 +1495,77 @@ mod tests {
     }
 
     #[test]
-    fn deferred_mode_separates_workers_json_and_metadata_requirements() {
-        let identity = resolve(&[
+    fn metadata_fields_are_checked_in_every_expression_but_dynamic_demand_is_not_guessed() {
+        for flag in [
+            "--meta-if",
+            "--keep-if",
+            "--drop-if",
+            "--tombstone-if",
+            "--tombstone-unless",
+            "--project",
+        ] {
+            let error = resolve(&["jkq", "-b", "x", "-t", "t", flag, "$meta.kye"]).unwrap_err();
+            assert!(
+                error.contains(flag) && error.contains("unknown $meta field \"kye\""),
+                "{error}"
+            );
+            for expression in [
+                "$meta.key = 'u'",
+                "($meta := {'kye':true}; $meta.kye)",
+                "$lookup($meta, $vars.field)",
+            ] {
+                resolve(&[
+                    "jkq",
+                    "-b",
+                    "x",
+                    "-t",
+                    "t",
+                    flag,
+                    expression,
+                    "--vars",
+                    r#"{"field":"kye"}"#,
+                ])
+                .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn metadata_gates_reject_payload_reads_before_connecting() {
+        for expression in [
+            "status = 'active'",
+            "$meta.key = 'u' and status = 'x'",
+            "$",
+            "$$",
+            "$eval('true')",
+        ] {
+            let error =
+                resolve(&["jkq", "-b", "x", "-t", "t", "--meta-if", expression]).unwrap_err();
+            assert!(
+                error.contains("--meta-if #1") && error.contains("move payload parts to --keep-if"),
+                "{error}"
+            );
+        }
+        let config = resolve(&[
             "jkq",
             "-b",
             "x",
             "-t",
             "t",
-            "--defer-json",
-            "--on-invalid-json",
-            "fail",
+            "--meta-if",
+            "$meta.partition = 0 and $vars.enabled",
+            "--vars",
+            r#"{"enabled":true}"#,
         ])
         .unwrap();
+        assert!(config.needs_worker());
+        assert!(!config.transform.needs_json);
+    }
+
+    #[test]
+    fn metadata_gates_separate_workers_json_and_metadata_requirements() {
+        let identity =
+            resolve(&["jkq", "-b", "x", "-t", "t", "--on-invalid-json", "fail"]).unwrap();
         assert!(!identity.needs_worker());
         let metadata = resolve(&[
             "jkq",
@@ -1445,12 +1573,11 @@ mod tests {
             "x",
             "-t",
             "t",
-            "--defer-json",
-            "--project",
-            "$meta.offset",
+            "--meta-if",
+            "$meta.offset >= '0'",
         ])
         .unwrap();
-        assert!(metadata.transform.defer_json);
+        assert!(!metadata.transform.needs_json);
         assert!(metadata.needs_worker());
         assert_eq!(
             metadata.requirements(),
@@ -1466,7 +1593,7 @@ mod tests {
             "x",
             "-t",
             "t",
-            "--keep-if",
+            "--meta-if",
             "$meta.key = 'user-42'",
         ])
         .unwrap();
@@ -1503,18 +1630,17 @@ mod tests {
             "x",
             "-t",
             "t",
-            "--defer-json",
             "-J",
             "--envelope-payload",
-            "value",
+            "json",
         ])
         .unwrap();
         assert!(value.needs_worker());
-        assert!(!value.transform.capabilities.needs_worker);
+        assert!(value.transform.needs_json);
     }
 
     #[test]
-    fn explicit_invalid_json_policy_forces_validation_on_the_identity_path() {
+    fn invalid_json_policy_does_not_force_validation_on_the_identity_path() {
         let default = resolve(&["jkq", "-b", "x", "-t", "t", "-p", "0"]).unwrap();
         assert!(!default.transform.capabilities.needs_worker);
 
@@ -1531,7 +1657,7 @@ mod tests {
                 policy,
             ])
             .unwrap();
-            assert!(explicit.transform.capabilities.needs_worker, "{policy}");
+            assert!(!explicit.needs_worker(), "{policy}");
         }
     }
 
@@ -1551,10 +1677,23 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(iso.timestamp_format, TimestampFormat::Iso8601);
+        let ms = resolve(&[
+            "jkq",
+            "-b",
+            "x",
+            "-t",
+            "t",
+            "-J",
+            "--timestamp-format",
+            "ms",
+        ])
+        .unwrap();
+        assert_eq!(ms.timestamp_format, TimestampFormat::Milliseconds);
         assert_eq!(iso.requirements(), default.requirements());
         assert_eq!(iso.needs_worker(), default.needs_worker());
         for extra in [
             vec!["--timestamp-format", "iso8601"],
+            vec!["--timestamp-format", "ms"],
             vec!["-J", "--timestamp-format", "unknown"],
             vec!["-J", "--timestamp-format"],
             vec!["-J", "--timestamp-format", "iso8601", "-f", "%T"],
@@ -1566,7 +1705,7 @@ mod tests {
     }
 
     #[test]
-    fn json_value_envelope_forces_validation_without_changing_the_default() {
+    fn json_envelope_payload_forces_validation_without_changing_the_default() {
         let default = resolve(&["jkq", "-b", "x", "-t", "t", "-p", "0", "-J"]).unwrap();
         assert!(!default.transform.capabilities.needs_worker);
         assert!(matches!(
@@ -1584,14 +1723,27 @@ mod tests {
             "0",
             "-J",
             "--envelope-payload",
-            "value",
+            "json",
         ])
         .unwrap();
         assert!(value.transform.capabilities.needs_worker);
         assert!(matches!(
             value.output,
-            OutputPlan::Envelope(EnvelopePayload::Value)
+            OutputPlan::Envelope(EnvelopePayload::Json)
         ));
+        assert!(
+            resolve(&[
+                "jkq",
+                "-b",
+                "x",
+                "-t",
+                "t",
+                "-J",
+                "--envelope-payload",
+                "value"
+            ])
+            .is_err()
+        );
     }
 
     #[test]
@@ -1672,7 +1824,7 @@ mod tests {
     }
 
     #[test]
-    fn vars_file_uses_the_existing_variable_plan() {
+    fn vars_at_path_uses_the_existing_variable_plan() {
         let path = std::env::temp_dir().join(format!("jkq-vars-{}.json", std::process::id()));
         let path_text = path.to_string_lossy().into_owned();
         let source = r#"{"tenant":"acme","cutoff":10}"#;
@@ -1686,24 +1838,34 @@ mod tests {
             "t",
             "-p",
             "0",
-            "--vars-file",
-            &path_text,
+            "--vars",
+            &format!("@{path_text}"),
             "--project",
             "$vars",
             "--check",
         ]);
-        fs::write(&path, "[]").unwrap();
-        let invalid = resolve(&[
-            "jkq",
-            "-b",
-            "x",
-            "-t",
-            "t",
-            "-p",
-            "0",
-            "--vars-file",
-            &path_text,
-        ]);
+        for (source, message) in [
+            ("{broken", "a valid JSON object"),
+            ("[]", "a JSON object"),
+            ("null", "a JSON object"),
+        ] {
+            fs::write(&path, source).unwrap();
+            let error = resolve(&[
+                "jkq",
+                "-b",
+                "x",
+                "-t",
+                "t",
+                "--vars",
+                &format!("@{path_text}"),
+                "--check",
+            ])
+            .unwrap_err();
+            assert!(
+                error.contains(&format!("--vars @{path_text}")) && error.contains(message),
+                "{error}"
+            );
+        }
         fs::remove_file(path).unwrap();
 
         let config = valid.unwrap();
@@ -1721,11 +1883,15 @@ mod tests {
             .write_compact(&mut bytes)
             .unwrap();
         assert_eq!(bytes, source.as_bytes());
-        assert!(
-            invalid
-                .unwrap_err()
-                .contains("$vars input must be a JSON object")
-        );
+    }
+
+    #[test]
+    fn kafka_record_errors_fail_by_default_or_are_skipped() {
+        let base = ["jkq", "-b", "x", "-t", "t"];
+        assert_eq!(resolve(&base).unwrap().kafka_error, KafkaErrorPolicy::Fail);
+        let skip = resolve(&[base.as_slice(), &["--on-kafka-error", "skip"]].concat()).unwrap();
+        assert_eq!(skip.kafka_error, KafkaErrorPolicy::Skip);
+        assert!(resolve(&[base.as_slice(), &["--on-kafka-error", "continue"]].concat()).is_err());
     }
 
     #[test]
@@ -1757,6 +1923,8 @@ mod tests {
     fn sizes_and_durations_are_checked_without_dependencies() {
         assert_eq!(parse_size("2MiB").unwrap(), 2 * 1024 * 1024);
         assert_eq!(parse_duration("5s").unwrap(), Duration::from_secs(5));
+        assert_eq!(parse_duration("2h").unwrap(), Duration::from_secs(7_200));
+        assert_eq!(parse_duration("1d").unwrap(), Duration::from_secs(86_400));
         assert!(parse_size("1MB").is_err());
         assert!(parse_duration("0ms").is_err());
     }
@@ -1773,107 +1941,154 @@ mod tests {
     }
 
     #[test]
-    fn help_describes_assignment_runtime_limits_and_output_modes() {
-        let help = RawCli::command().render_long_help().to_string();
-        assert!(help.contains("Partitions to consume; defaults to all topic partitions"));
-        assert!(help.contains("Maximum admitted input records per partition"));
-        assert!(help.contains("Validate local configuration and exit without connecting"));
-        assert!(help.contains("Owned source-byte admission budget; supports KiB, MiB, and GiB"));
-        assert!(help.contains("Number of Kafka consumers"));
-        assert!(help.contains("--consumers <CONSUMERS>"));
-        assert!(!help.contains("--jobs"));
-        for flag in [
-            "--drop-if",
+    fn help_groups_options_and_states_pipeline_and_exit_codes() {
+        let short = RawCli::command().render_help().to_string();
+        let long = RawCli::command().render_long_help().to_string();
+        assert!(short.contains("Usage: jkq -b BROKERS -t TOPIC [OPTIONS]"));
+        let mut position = 0;
+        for heading in [
+            "Source and range:",
+            "Selection and actions (JSONata; predicates must return true or false):",
+            "Output:",
+            "Errors (per record):",
+            "Runtime:",
+            "Kafka configuration:",
+        ] {
+            let found = short[position..]
+                .find(heading)
+                .unwrap_or_else(|| panic!("{heading} missing or out of order:\n{short}"));
+            position += found + heading.len();
+        }
+        for line in [
+            "-p, --partition <SET>",
+            "--follow ",
+            "--meta-if <EXPR>",
+            "--validate-json",
+            "--keep-if <EXPR>",
+            "--tombstone-unless <EXPR>",
+            "--project <EXPR>",
+            "--vars <OBJECT|@PATH>",
+            "--envelope-payload <string|json>",
+            "--timestamp-format <ms|iso8601>",
+            "--on-kafka-error <fail|skip>",
+            "--threads <N>",
+            "[default: auto]",
+            "-h, --help",
+            "-V, --version",
+            "Pipeline: --meta-if → tombstones → JSON validation → keep/drop → tombstone-if/-unless → project → output",
+            "Exit: 0 done, 1 runtime error, 2 usage/config/compile error, 130/143 signal",
+        ] {
+            assert!(short.contains(line), "{line}:\n{short}");
+        }
+        for absent in [
+            "--defer-json",
+            "--snapshot",
             "--drop-unless",
-            "--keep-if",
-            "--tombstone-if",
-            "--tombstone-unless",
+            "-file",
+            "--jobs",
+            "string|value",
+            "continue",
         ] {
-            assert!(help.contains(&format!("{flag} <EXPR>")));
+            assert!(!long.contains(absent), "{absent}:\n{long}");
         }
-        for flag in [
-            "--drop-if-file",
-            "--drop-unless-file",
-            "--keep-if-file",
-            "--tombstone-if-file",
-            "--tombstone-unless-file",
-            "--project-file",
+        for section in [
+            "end captured at startup",
+            "Pipeline: --meta-if → tombstones → JSON validation → keep/drop → tombstone-if/-unless → project → output\n",
+            "Offsets (-o):",
+            "Format placeholders",
+            "Examples:",
+            "--follow",
         ] {
-            assert!(help.contains(&format!("{flag} <PATH>")));
+            assert!(long.contains(section), "{section}:\n{long}");
         }
-        assert!(help.contains("TOMBSTONES & METADATA PREDICATES:"));
-        assert!(help.contains("combined metadata+payload predicate"));
-        assert!(help.contains("$meta fields:"));
-        assert!(help.contains("Drop source and predicate-generated tombstones before projection"));
-        assert!(help.contains("Strict JSON object available as $vars"));
-        assert!(help.contains("Read the strict JSON object available as $vars from a file"));
-        assert!(help.contains("Build each non-tombstone payload before final -f formatting"));
-        assert!(help.contains("Format output with kcat-compatible placeholders"));
-        assert!(help.contains("[default: %s\\n]"));
-        assert!(help.contains("Emit a binary-safe jkq JSON envelope instead of -f output"));
-        assert!(help.contains("Payload representation for -J envelopes"));
-        assert!(help.contains("--timestamp-format <TIMESTAMP_FORMAT>"));
-        assert!(help.contains("[possible values: iso8601]"));
-        assert!(help.contains("does not force JSON parsing"));
-        assert!(help.contains("forces validation and compacts pass-through payloads"));
-        assert!(help.contains("[default: string]"));
     }
 
     #[test]
-    fn keep_if_expression_files_and_compile_locations_resolve_in_order() {
+    fn at_path_expressions_and_compile_locations_resolve_in_order() {
         let dir = std::env::temp_dir().join(format!("jkq-expr-files-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let drop_file = dir.join("drop.jsonata");
         let keep_file = dir.join("keep.jsonata");
         let proj_file = dir.join("proj.jsonata");
+        let bad_file = dir.join("bad.jsonata");
+        let invalid_utf8 = dir.join("invalid.jsonata");
         fs::write(&drop_file, "disabled = true").unwrap();
         fs::write(&keep_file, "$meta.key = 'k1'").unwrap();
         fs::write(&proj_file, "{\"id\": id}").unwrap();
+        fs::write(&bad_file, "id\n+ [").unwrap();
+        fs::write(&invalid_utf8, b"\xff").unwrap();
+        let at = |path: &PathBuf| format!("@{}", path.display());
+        let base = ["jkq", "-b", "localhost", "-t", "events"];
 
-        let config = resolve(&[
-            "jkq",
-            "-b",
-            "localhost",
-            "-t",
-            "events",
-            "--keep-if-file",
-            keep_file.to_str().unwrap(),
-            "--drop-if-file",
-            drop_file.to_str().unwrap(),
-            "--keep-if",
-            "status = 'ok'",
-            "--project-file",
-            proj_file.to_str().unwrap(),
-        ])
+        let config = resolve(
+            &[
+                base.as_slice(),
+                &[
+                    "--meta-if",
+                    &at(&keep_file),
+                    "--keep-if",
+                    &at(&keep_file),
+                    "--drop-if",
+                    &at(&drop_file),
+                    "--keep-if",
+                    "status = 'ok'",
+                    "--project",
+                    &at(&proj_file),
+                ],
+            ]
+            .concat(),
+        )
         .unwrap();
+        let compile_error =
+            resolve(&[base.as_slice(), &["--keep-if", &at(&bad_file)]].concat()).unwrap_err();
+        let utf8_error =
+            resolve(&[base.as_slice(), &["--project", &at(&invalid_utf8)]].concat()).unwrap_err();
+        let missing = dir.join("missing.jsonata");
+        let missing_error =
+            resolve(&[base.as_slice(), &["--drop-if", &at(&missing)]].concat()).unwrap_err();
         fs::remove_dir_all(&dir).unwrap();
 
+        assert_eq!(
+            config.transform.metadata_gates[0].origin,
+            format!("--meta-if {} #1", at(&keep_file))
+        );
         assert_eq!(config.transform.drops.len(), 3);
         assert!(!config.transform.drops[0].trigger);
         assert_eq!(
             config.transform.drops[0].origin,
-            "keep-if-file predicate #1"
+            format!("--keep-if {} #1", at(&keep_file))
         );
         assert!(config.transform.drops[1].trigger);
         assert_eq!(
             config.transform.drops[1].origin,
-            "drop-if-file predicate #1"
+            format!("--drop-if {} #1", at(&drop_file))
         );
         assert!(!config.transform.drops[2].trigger);
-        assert_eq!(config.transform.drops[2].origin, "keep-if predicate #1");
+        assert_eq!(config.transform.drops[2].origin, "--keep-if #2");
         assert!(config.transform.projection.is_some());
+        assert_eq!(
+            config.transform.projection_origin,
+            format!("--project {}", at(&proj_file))
+        );
+        assert!(
+            compile_error.starts_with(&format!(
+                "--keep-if {} #1 JSONata compile error at 2:",
+                at(&bad_file)
+            )),
+            "{compile_error}"
+        );
+        for (error, path) in [(utf8_error, &invalid_utf8), (missing_error, &missing)] {
+            assert!(
+                error.starts_with("cannot read --") && error.contains(&at(path)),
+                "{error}"
+            );
+        }
 
-        let err = resolve(&[
-            "jkq",
-            "-b",
-            "localhost",
-            "-t",
-            "events",
-            "--project",
-            "id\n+ [",
-        ])
-        .unwrap_err();
-        assert!(err.contains("at 2:"), "{err}");
+        let err = resolve(&[base.as_slice(), &["--project", "id\n+ ["]].concat()).unwrap_err();
+        assert!(
+            err.starts_with("--project JSONata compile error at 2:"),
+            "{err}"
+        );
     }
 
     #[test]
