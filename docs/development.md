@@ -57,7 +57,7 @@ CI runs the same checks.
 
 ## jx dependency
 
-The normal dependency selects the published jx `v0.3.0` Git tag; `Cargo.lock`
+The normal dependency selects the published jx `v0.4.0` Git tag; `Cargo.lock`
 pins its exact source revision. Its public compiler uses the common semantic IR;
 no backend flag, source patch or local path is needed. Published tags must not move.
 
